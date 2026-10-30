@@ -29,6 +29,7 @@ import (
 	"github.com/covoyage/covo-agent/internal/logutil"
 	"github.com/covoyage/covo-agent/internal/safego"
 	"github.com/covoyage/covo-agent/internal/slashcmd"
+	toolssubagent "github.com/covoyage/covo-agent/internal/tools/subagent"
 	agentui "github.com/covoyage/covo-agent/internal/tui"
 	"github.com/covoyage/covo-agent/internal/workspace"
 )
@@ -77,6 +78,12 @@ type interactiveSession struct {
 	cancelRun     atomic.Pointer[context.CancelFunc]
 	cancelSide    atomic.Pointer[context.CancelFunc]
 	pendingImages sync.Map
+	turnMu        sync.Mutex
+	turnActive    *turnReservation
+	wakeScope     string
+	wakeOwner     toolssubagent.SpawnOrigin
+	wakeStopped   bool
+	turnClosed    bool
 
 	// Subagent view state: which sub-agent transcript panel is open ("" = none).
 	subagentViewMu     sync.Mutex
@@ -115,6 +122,7 @@ func (s *interactiveSession) switchPromptQueue(sessionID string) {
 }
 
 func (s *interactiveSession) stashComposerDraft() {
+	s.invalidateAutomaticWork()
 	if s.app == nil {
 		return
 	}
@@ -212,13 +220,21 @@ func loggingRetainDays(cfg *cli.Config) int {
 // run boots the agent and the TUI, then blocks until the app finishes.
 func (s *interactiveSession) run() {
 	// Redirect logs to a rotating file to prevent stderr from corrupting the TUI.
-	logFile, err := logutil.OpenAppLog(s.homeDir, logutil.ResolveRetainDays(loggingRetainDays(s.cfg)))
+	previousLogOutput, previousSlog := log.Writer(), slog.Default()
+	logFile, err := logutil.OpenAsyncAppLog(s.homeDir, logutil.ResolveRetainDays(loggingRetainDays(s.cfg)))
+	defer func() {
+		log.SetOutput(previousLogOutput)
+		slog.SetDefault(previousSlog)
+		if logFile != nil {
+			if err := logFile.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "covo-agent diagnostic logging: %v\n", err)
+			}
+		}
+	}()
 	var logWriter io.Writer = logFile
 	if err != nil {
 		log.Printf("open log file: %v", err)
 		logWriter = io.Discard
-	} else {
-		defer logFile.Close()
 	}
 	s.logger = configureInteractiveLogging(logWriter)
 
@@ -411,6 +427,13 @@ func (s *interactiveSession) run() {
 	s.openOrResumeSession(covoAgent)
 	s.bindPromptQueue(covoAgent.SessionManager().CurrentID())
 	defer func() {
+		s.turnMu.Lock()
+		s.turnClosed = true
+		s.wakeStopped = true
+		if s.turnActive != nil {
+			s.turnActive.cancel()
+		}
+		s.turnMu.Unlock()
 		shared.RuntimeState.PersistPromptQueue(context.Background())
 		s.agentRuntime.Close()
 	}()
@@ -434,6 +457,14 @@ func (s *interactiveSession) run() {
 	}
 
 	s.agentRuntime.OnReplace(func(replacement runtimeapp.AgentReplacement) {
+		s.invalidateAutomaticWork()
+		id := replacement.Agent.SessionManager().CurrentID()
+		if id != "" && shared.RuntimeState.PromptQueueSessionID() == id {
+			if err := shared.RuntimeState.RebindPromptQueueSession(context.Background(), replacement.Agent.SessionManager(), id); err != nil {
+				log.Printf("rebind prompt queue after replacement: %v", err)
+				loadUIBus().PrintError(err)
+			}
+		}
 		if s.changedFiles != nil {
 			s.changedFiles.Rebind(replacement.Core)
 		}

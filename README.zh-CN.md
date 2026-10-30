@@ -180,6 +180,34 @@ covo-agent exec "找出测试失败的原因" \
 
 使用 `covo-agent --help` 查看完整且与当前版本一致的参数列表。
 
+待处理的 Steering 消息（如 `/steer` 或交互会话中的子 Agent 完成通知）会唤醒 `sessions_wait` 的任意子任务等待或指定子任务等待，不会取消当前运行或子任务。进入等待前和等待期间每 200 毫秒检查一次，消息会在下一次模型请求前注入。普通背景上下文和排队的 follow-up 不会打断等待。
+
+交互会话的子任务完成唤醒按代际隔离。结果会**先保存**到启动子任务时固定的父会话，再通知 UI。停止会使自动工作失效，包括仍在准备 prompt/模型请求的阶段；旧子任务可以继续完成并保存结果，但不能重新启动或 Steering 后续新任务。停止或配置变更后，新的、已被接受的显式请求（包括用户明确排队的 prompt）会为符合条件的自动工作建立新代际。Plan 模式不新启动自动回合或新提交完成结果 Steering，但不会撤回阶段切换前已经投递的上下文；单独切回 Act 不会重放积压消息。Agent/会话/执行阶段变更、准备历史回退或退出 UI 时，旧预约会失效。
+
+自动回合与普通提交串行准入，在准备完成和真正分发模型请求前复验。它只预览已获准代际内的消息，不提前清空旧消息或其他代际；模型成功读取且确认 inbox 上下文已进入持久化会话历史后，才确认消费。在消费前被拒绝/取消、模型调用失败或上下文未持久化的结果仍保留；之后停止不会撤销已经完成的持久化投递。自动处理失败会暂停后续自动重试，等待明确输入。持久化失败不会触发自动唤醒。运行中完成结果的 Steering 仍保留 inbox 持久化后备，因此是**至少一次**而非恰好一次投递，之后显式请求可能再次看到已注入的结果。
+
+唤醒控制状态只属于当前 UI 进程，不随重启恢复；保存的结果仍可读取，但新 UI 不会自动接管旧代际。同一会话内替换 Agent 会保留会话身份和用户明确排队的 prompt；旧 Agent 关闭后，晚到的子任务仍能向原 inbox 保存结果。
+
+新投递的普通/自动 inbox 和交互子任务完成 Steering 都是低信任的 **user 角色数据**，来源名为 `covo_inbox`、`covo_subagent_result`，不是 system 指令或新的真人请求。来源字段和正文以 JSON 转义装入宿主封套，短文本或看似已包装的输入也不会跳过。可信 system 提示单独使用固定文字，不插入外部正文；来源标签仅用于溯源，不授予权限，也不证明真实性。Stop/Plan、范围、审批和 schema 审阅规则保持有效，子任务声称完成仍需验证。
+
+自动回合确认消费时要求持久化历史中的 user 角色、来源名、代际/消息身份及完整封套均匹配。来源名可随会话恢复保留，不依赖通用 metadata 是否落盘。外部完成 Steering 不会计作真人 prompt 轨迹；真人 Steering，以及用户直接引用同样封套文字的输入保持原有语义。显式 inbox 的既有 drain 行为和至少一次投递语义不变。
+
+这是投递角色边界，**不是** prompt injection 沙箱，也不能保证模型行为。本批不改写用户/项目指令、工具结果角色、压缩摘要或任意可信插件的状态改写。旧 system 角色 inbox 记录缺乏可靠来源信息，**不通过文本猜测迁移**，保留原角色；不希望复用旧高优先级上下文时应新建会话。
+
+MCP 工具列表变更通知会在后续发现或调用前刷新目录，同一轮 Agent 运行内即可生效。列表会完整分页并仅发布稳定快照；每次成功刷新都会推进连接的目录版本，桥接调用需要重新审阅 schema。刷新失败时保留旧快照但明确报错，自动重试冷却 5 秒；可用 MCP 工具的 `refresh` 操作立即重试。原有沙箱和审批检查保持有效。
+
+匹配的 Agent 目录通过有界弱引用索引复用不可变的搜索/schema 准备结果。连接身份、目录版本、权限、输出预算与 schema 审阅状态保持独立；索引不会让已结束 Agent 的 schema 持续存活。测量范围与复现命令见[工具目录](docs/tool-catalog.md)。
+
+### 工具输出采集限额
+
+`run_code` 的 stdout 和普通诊断 stderr **各保留最多 100 KiB**；后台 `process` 的 stdout/stderr 合计**每个进程最多保留 200,000 字节**。采集器保留固定头部和滚动尾部，超限后继续排空，并插入省略提示，不会因截断而切开有效 UTF-8 字符。这些是输出采集限额，不是执行程序、宿主工具或同时运行进程数的内存沙箱。
+
+返回字段包括 `output_bytes`、`retained_bytes`、`omitted_bytes`、`truncated`、`output_complete` 和 `output_drain_timed_out`；`run_code` 另有各输出流的字节总数。计数基于原始输出字节，不计省略提示或显示规范化；`run_code` 仍可能裁掉首尾空白。进程 poll/wait 预览另有限额（1,000/2,000 字节），list 预览为 200 字节，相应省略量包括显示省略。`process log` 分页的是有限的保留视图，offset 和 `total_lines` 针对该视图（含省略提示），而非原始完整输出。
+
+进程退出与管道完成分别报告：直接子进程退出后，最多再等 **2 秒**排空被后代继承的管道，超时则关闭读取端并标记采集不完整，不修改子进程退出码。进程刚退出但仍在排空时，可能暂时显示 `output_complete=false`。`output_complete=true` 只表示读到了输出流结尾，不代表没有省略字节。排空超时不会终止主动存活的后代进程，需另行管理其生命周期。
+
+Code Mode stderr 同时承载逐行工具请求。普通诊断行可以超过采集限额，仍会被排空；超过 100 KiB 的 JSON/IPC 帧会明确拒绝，工具响应限制在略小于 1 MiB，以适配生成 SDK 的 scanner。已接受的嵌套调用仍然串行，并遵守原有调用次数及审批限制。协议读写失败会显式报错，执行出错时也保留输出采集元数据。宿主回调必须响应 context 取消：采集泵在取消后停止等待，但不能强行停止忽略 context 的 Go 回调。这不是对任意宿主工具结果对象的流式序列化限额。
+
 ## 命令地图
 
 | 范围 | 命令 |
@@ -257,8 +285,10 @@ Profile 使用独立的数据目录：
 | `.covo-agent.yaml` | 项目级覆盖配置 |
 | `~/.covo-agent/sessions/` | 持久会话和生命周期 Sidecar |
 | `~/.covo-agent/skills/` | 已安装及用户创建的技能 |
-| `~/.covo-agent/covo-agent.log` | 当前运行日志；按天轮转为 `covo-agent-YYYY-MM-DD.log`（默认保留 7 天） |
+| `~/.covo-agent/covo-agent.log` | 异步诊断日志；按天/8 MiB 轮转，受管文件合计最多 64 MiB，默认最多保留 7 天 |
 | `~/.covo-agent/profiles/` | 隔离的 Profile 数据 |
+
+会话 SQLite 写入会先取得写锁，再分配消息序号。连接使用 5 秒忙等待超时；取得写锁失败时最多额外尝试两次，分别退避 100/200 毫秒。事务内容和失败的提交不会自动重放。提交出错会报告写入结果不确定，重试非幂等操作前应先检查持久化状态。每次建立连接（包括重连）都会启用外键约束。
 
 ## 安全机制
 
@@ -272,7 +302,25 @@ covo-agent exec "运行测试并修复一个失败" \
   --deny 'bash:git push*'
 ```
 
-`--yolo` 会关闭危险操作审批。只应在允许工具不受限制执行的隔离环境中使用。
+`--yolo` 只绕过普通危险操作提示，不绕过硬拒绝或已配置的当次人工检查点。只应在允许普通工具自由执行的隔离环境中使用。
+
+### 一次性人工检查点
+
+先启用既有的 **`exec-policy` 实验开关**（默认关闭），再在实际选中的 `policy.yaml` 或 `.covo-agent-policy.yaml` 添加原始命令前缀：
+
+```yaml
+prompt_user:
+  - "git push"
+  - "npm publish"
+```
+
+策略搜索顺序不变：先 home、后工作区，采用首个文件而非合并。`prompt_user` 对去除首尾空白的提交命令做字面前缀比较，路径斜杠、shell 分隔符等后缀不会使其漏匹配。它**不是 glob，也不是 shell 解析器**；空前缀、glob 写法和多行前缀会使策略加载失败。前缀可能保守地匹配更长的命令名。既有命令/工具/路径拒绝优先；命中的人工检查点优先于普通 allow、YOLO、审批 off、历史/会话/分类授权、smart 审阅和 Hook 放行。
+
+本批覆盖 Agent 管理的 `bash` 和 `process(action="spawn")`，包含经 `InvokeTool` 的嵌套调用。不解释 shell 别名、包装器、process stdin、其他工具内嵌代码、远程命令或用户手动终端/shell escape；应为实际提交的相关前缀配置规则。这是**应用层策略，不是 OS 沙箱或防篡改的管理员策略**，策略文件和 feature 配置应另行保护。
+
+原生 TUI 展示转义且已脱敏的命令、原始参数 SHA-256 和唯一请求 ID。独立选择器只有**仅接受本次 / 拒绝 / 取消**，默认拒绝，不保存任何授权。文本 yes、普通审批回调、模型提问/回答均不能替代确认。响应绑定当前请求和完整参数字节；取消、会话/阶段往返切换、core/Agent 替换和过期回调会使确认失效。
+
+本批不为 headless、ACP、gateway 普通审批桥或子任务提供该能力：命中时即使有通常的自动批准设置也明确拒绝；子任务不继承父 TUI 的 requester。嵌入宿主有独立的 `SetHumanCheckpointRequester` 接口，只应连接真正由人操作、绑定请求的前端。默认不会新增任何检查点规则。
 
 ## 可观测性
 
@@ -286,6 +334,24 @@ export COVO_OTEL_HEADERS="Authorization: Basic $(echo -n 'pk-lf-你的公钥:sk-
 
 会话内所有行为都会以 OTel trace 导出：会话根 span 携带 `session.id` / `langfuse.session.id`，每次 LLM 调用（agent 主回合、上下文压缩、标题生成、代码审查、guardrail、辅助 provider）都会成为带 GenAI 语义约定属性的 model span（`gen_ai.request.*`、`gen_ai.prompt`、`gen_ai.completion`、`gen_ai.usage.*`、`gen_ai.response.*`），后端可据此计算 token 用量与成本。Headless、one-shot、review、后台任务与 cron 调用同样会被追踪并在退出时刷新导出。
 
+### 只读请求观测与墙钟耗时
+
+进程内集成可通过 `lifecycle.Global().RegisterObserver` 注册 `lifecycle.Observer`，用 `UnregisterObserver` 移除。`ModelRequest` 接收仅含值类型的 `pre_model_request` / `post_model_request` 事件，覆盖每次实际 Provider 包装层调用，包括核心重试、主模型和独立辅助 Provider。关联信息包括调用实例、逻辑请求、运行、会话、Agent、回合，以及可用的组件/子 Agent ID。主模型重试共享逻辑请求 ID，并递增 attempt；独立辅助调用使用不同的逻辑请求 ID。Provider 内部的 HTTP 重试不单独可见。
+
+事件包含模型/Provider/任务类别、流式标记、完成/失败/取消状态、脱敏错误摘要、单次尝试耗时和可用用量（包括流式部分用量），不暴露请求/响应/context 指针，也不复制 prompt 或工具正文。错误摘要沿用现有诊断脱敏器，不保证任意 Provider 错误文本都不含敏感信息。修改事件或回调 panic 不会改变操作输入、返回结果、权限或模型上下文；panic 会被记录。回调同步执行，请求后观测先于后续工具分发，且可能被并发调用，应保持轻量。这些是 Go 诊断回调，不是新增的可执行 Shell Hook 事件。
+
+`Observer.Timing`、DEBUG 日志和 `CovoAgent.WallTiming()` 提供不重复计时的**墙钟占用分解**，并非因果关键路径。每个回合及整次核心运行分别输出摘要：整次运行从 `BeforeAgentRun` 开始，覆盖回合之间的压缩；回合从 `BeforeTurn` 开始，不统计核心运行之前的 CLI 准备或命令排队时间。重叠区间只计一次，优先级如下：
+
+1. `approval`：权限检查回调内的时间，包括自动检查，不代表一定在等待人工。
+2. `auxiliary`：压缩、标题生成、审查等辅助模型调用。
+3. `model`：主 Provider 的请求尝试。
+4. `tools`：整批工具阶段及其前后 Hook，扣除更高优先级的重叠时间。
+5. `overhead`：其余间隙，包括未单独埋点的工作和重试退避。
+
+这些分类之和严格等于对应作用域的测量耗时。并行工具不会逐个累加耗时，迟到的辅助调用结束也不会延长已关闭的作用域或污染下一次运行。这**不等同于**跨子 Agent 的依赖关键路径，不区分 CPU 与网络时间，也不是纯 Provider 网络延迟（流式背压可能计入）。每个活动作用域仅维护固定大小状态，只保留最近一次完成的运行/回合摘要；自行保留事件历史的集成需另设容量限制。
+
+启用 metrics 后，`covo_agent.wall_time` 以秒记录，并仅使用 `scope`、`category`、`status` 标签。聚合时应选择一种 scope，不能把运行和回合数据相加，否则会重复统计。既有 GenAI 用量和延迟指标保持不变。
+
 ### 环境变量
 
 | 变量 | 说明 |
@@ -293,7 +359,7 @@ export COVO_OTEL_HEADERS="Authorization: Basic $(echo -n 'pk-lf-你的公钥:sk-
 | `COVO_OTEL_ENDPOINT` | 追踪用的 OTLP HTTP 端点（自动补 `/v1/traces`）。设置后同时隐含 `COVO_OTEL_ENABLED=true`。 |
 | `COVO_OTEL_HEADERS` | 附加 HTTP 头，例如 `Authorization: Basic ...`。多个 header 用 `,` 或 `;` 分隔；每个 header 的 key 与 value 用 `:` 或 `=` 分隔，例如 `Authorization: Basic ..., X-Tenant: acme`。 |
 | `COVO_OTEL_SERVICE_NAME` | `service.name` 资源属性（默认 `covo-agent`）。 |
-| `COVO_OTEL_METRICS_ENABLED` | 选择开启 OTLP metrics（`true`/`1`）。输出 GenAI 用量/耗时计数器、单次调用成本、错误计数（模型调用/工具执行/agent 运行）与进程指标。 |
+| `COVO_OTEL_METRICS_ENABLED` | 选择开启 OTLP metrics（`true`/`1`）。输出 GenAI 用量/耗时计数器、单次调用成本、错误计数、独占墙钟耗时分类与进程指标。 |
 | `COVO_OTEL_METRICS_ENDPOINT` | metrics 端点；默认沿用 `COVO_OTEL_ENDPOINT`。Langfuse 仅接收 trace，metrics 需指向 Collector。 |
 | `COVO_OTEL_EXPORT_INTERVAL` | 周期性导出间隔（默认 `30s`）。 |
 | `COVO_OTEL_ENABLED` | 旧版开关；仅设置 `COVO_OTEL_ENDPOINT` 即可启用导出。 |
@@ -317,6 +383,28 @@ covo-agent 兼容 [Claude Code hooks 协议](https://docs.anthropic.com/en/docs/
 | `COVO_CLAUDE_HOOKS_PATH` | 额外 hooks 文件，冒号分隔，在用户/项目文件之后加载。 |
 | `COVO_CODEX_HOOKS_DISABLED` | 设为 `true` 跳过加载 Codex hooks。 |
 | `COVO_CODEX_HOOKS_PATH` | 额外 hooks 文件，冒号分隔，在用户/项目文件之后加载。 |
+
+### 可选的 Hook 内容绑定
+
+在命令处理器中添加 covo-agent 扩展字段 `content_paths`，可将授权绑定到指定脚本文件或受管目录。项目、Claude Code 与 Codex 格式及热重载均支持。例如 `.covo-agent-hooks.json`：
+
+```json
+{
+  "hooks": [{
+    "event": "PreToolUse",
+    "matcher": "read|bash",
+    "command": "sh scripts/hooks/check.sh",
+    "content_paths": ["scripts/hooks"]
+  }]
+}
+```
+
+- 相对路径以工作区为基准，不以 hooks 配置文件目录为基准；也支持绝对路径。内容绑定命令在已批准的工作区目录运行。请显式声明希望覆盖的脚本及依赖，系统不会推断任意 Shell 命令的依赖。
+- 既有的命令白名单**不会**自动批准声明的内容。可通过 `COVO_ACCEPT_HOOKS=true` 在注册/重载时明确批准当前内容，嵌入宿主也可先调用 `ShellHookManager.ApproveHook(spec)` 再注册。授权保存在 `hook-trust.json`，绑定工作区、事件、matcher、命令、异步/超时设置与声明路径。启用后删除 `content_paths` 不能退回旧命令白名单；主动取消绑定需用不带内容声明的规格调用 `ApproveHook`。
+- 每次启动前都会在 Hook 超时预算内重新检查内容 SHA-256、名称和权限。内容变更、文件缺失、符号链接根/条目、特殊文件、读取失败或信任状态不可用均会拒绝启动。同步校验失败会阻止触发操作，且不会触发 fail-open 熔断跳过；异步失败会记录警告但不取消父任务。加载/重载阶段发现的未授权 Hook 会被跳过并记录警告。
+- 每次校验最多接受 64 个声明路径、4,096 个文件/目录条目，以及合计 64 MiB 文件数据。不允许声明整个工作区或文件系统根目录。缓存和生成文件也包含在校验内，建议精确声明脚本与依赖，而非虚拟环境或 Hook 自身会写入的目录。
+
+从未启用 `content_paths` 的工作区/事件/命令保持原有命令授权行为。这是可选的启动前完整性检查，不是沙箱或不可变执行快照：未声明的解释器/依赖，以及校验后的并发修改，不在其保证范围内。
 
 ## 外部代理委托
 
@@ -352,7 +440,35 @@ covo-agent doctor --fix
 - Git 与浏览器可用性；
 - 终端颜色、剪贴板、Multiplexer 和键盘能力。
 
-交互模式下的告警会写入 `~/.covo-agent/covo-agent.log`，避免破坏 Alternate Screen TUI 的输入框和布局。当天日志会在本地午夜轮转为 `covo-agent-YYYY-MM-DD.log`，超过 7 天的日期文件会被删除。可用 `config.yaml` 的 `logging.retain_days` 或环境变量 `COVO_LOG_RETAIN_DAYS` 调整保留天数。
+交互模式下的告警会写入 `~/.covo-agent/covo-agent.log`，避免破坏 Alternate Screen TUI。交互、ACP 与 MCP 服务端日志使用 256 条容量的异步队列，每次接受的写入最多 64 KiB，排队载荷最多占 16 MiB，另有一条正在写入的记录。队列满或记录超限会明确返回丢弃错误；可写入时会输出累计丢弃统计，退出时也会向 stderr 报告丢弃或磁盘错误。退出最多等待 2 秒排空普通诊断日志，超时会报错，不会宣称已成功刷盘。
+
+日志在本地午夜或达到 8 MiB 时轮转。首个日期归档使用 `covo-agent-YYYY-MM-DD.log`，同日额外分段带数字后缀。使用同一目录的协作写入者通过文件锁协调，并重新打开已轮转的句柄。受管当前/归档文件每个最多 8 MiB，合计最多 64 MiB；已有超大文件保留其最新尾部。空间不足时删除最旧归档，不清理无关文件。`logging.retain_days` 或 `COVO_LOG_RETAIN_DAYS` 可调整默认 7 天的时间窗口，但字节限额仍然生效。
+
+### Rollout 增量持久化
+
+启用 `COVO_ROLLOUT=true` 后，完整模型请求/响应、工具结果与子 Agent 关联会逐条提交到有序 SQLite 事件日志，不再把已完成回合及请求快照累积在运行中的 Recorder 内存里。`Get`、重放和导出时重建完整历史，旧版快照记录仍可读取。显式读取/导出全部历史仍需要与历史大小相应的内存；Recorder 不限制单次模型上下文或响应的大小。
+
+Rollout/审计数据**不使用**允许丢弃的诊断队列，也不受普通日志清理限额影响。持久化失败会阻止后续模型请求并保留未提交事件；最多缓冲 64 个待写事件，达到限额后让生产者反压等待，不淘汰数据。按序号重试是幂等的，提交结果不确定时也不会重复追加。后续用户请求会先尝试有界补写，嵌入宿主也可调用 `Recorder.Flush`。存储恢复前，待写数据仍只在内存中，因此报错不能保证进程退出或断电后仍可恢复。
+
+启用 Rollout 时，存储初始化失败会直接报错，不再降级为无限增长的内存追踪。中断/取消的运行会尝试独立且有界的持久化，流式调用也会在交互记录成功后才报告成功结束。独立调用 `NewRecorder` 且不提供 `Store` 的宿主，仍可显式使用旧的内存模式。
+
+### 生成输出与观察到的会话历史
+
+推理的 `Response` 仍表示生成输出，包含失败/部分输出，不能据此认定已被会话接收。独立的 `history` 修订流会在消息进入 SDK 状态后，以及运行、回合和模型调用边界观察实际状态。因此，模型后置 Hook 改写、禁止保存的响应、消息写入被拒绝、工具输出替换、上下文压缩和切换会话，都不会覆盖原始推理输出。修订按位置替换后缀，保留旧版本和顺序，不通过相同文本猜测推理来源；存在的原生消息 ID、内容块和元数据会一并保留。
+
+`Rollout.ObservedHistory()` 可重建最新观察状态；旧记录缺少观察信息时表示**未知**，而不是“所有生成结果都已被接受”。日志恢复、整份快照保存、导出/导入与 trace reduction 均保留修订。缩减后的 trace 在独立 `histories` 字段标记 `observed_state_not_disk_verified`：观察到 SDK 状态**不等于**会话数据库已成功保存，也不保证捕获观察点之间所有短暂的直接状态修改。既有 replay 仍是推理级重放，不作为已接收历史的重建器。
+
+逻辑 provider 分发请求会在模型准备 Hook 完成后、调用 provider 包装栈之前脱离可变对象，因此后续请求/schema 变更不会改写记录的 prompt；这不是网络报文抓取。Trajectory 中的用户条目只在 SDK 接收最终消息后记录，覆盖排队/Steering 输入，并继续强制脱敏。被 `UserPromptSubmit` 拒绝或在消息写入时被拒绝的输入不会产生 prompt 条目。Rollout 保持现有逐字记录策略。
+
+### MCP 原生证据
+
+启用 `COVO_ROLLOUT=true` 时，MCP 调用会在独立的 `mcp_evidence` 中记录关联的准入/结束事件。准入记录 SDK 原始调用者的 ID、名称、参数字节，嵌套分发身份，实际远端参数，以及获准的连接身份、目录版本和本地参数契约。桥接审阅仍绑定同一契约。直接 MCP、经审阅的 `tool_call` 和 Code Mode 宿主委托共用该路径，不会绕过权限、schema 审阅或 Plan 模式。
+
+结束事件保留 MCP 客户端返回的未展平结果值，包括 `structuredContent`、图片/资源块、`_meta`，以及可获得的原生 RPC 错误值。不从会话文本反查证据，因此移除历史、上下文压缩、结果缩短或稍后更换目录/连接不会改写证据。这不是完整网络抓包：不复原 HTTP headers、外层 JSON-RPC 信封或工具列表解析时已丢弃的未知字段；契约记录的是本地获准目录投影。模型可见的结果格式保持不变。
+
+每项 payload（原始/分发参数、实际参数、契约、结果或错误）的**原始字节保留上限为 1 MiB**。限额内使用 JSON base64 编码保持字节不变；超限只保留 SHA-256、字节数和明确的省略原因，不把部分 JSON 当作完整证据。此限制约束保留的证据，不约束既有传输层的响应分配或整个 trace 的大小。证据遵循 Rollout **本地逐字记录策略**，可能含调用中的敏感内容，并会随显式 trace 导出一起导出。不读取/复制连接 headers、环境变量或认证配置，但调用参数/结果本身仍可能包含敏感值；没有新增外发渠道，未启用 Rollout 时不产生证据记录。
+
+准入证据必须先落盘，随后才调用客户端。分发后的持久化失败会明确提示远端**可能已经执行完成**、不可自动重试，并沿用 Rollout 失败策略暂停后续模型工作。补写证据不会重新执行远端操作。缺少结束事件表示**结果未知**，而不是“肯定未执行”；收到 MCP 返回值（包括 `isError`）也不等于成功或安全认证。日志恢复、整份快照保存、导出/导入和 trace reduction 均保留独立证据。
 
 ## 开发
 

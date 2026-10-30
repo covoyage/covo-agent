@@ -12,6 +12,15 @@ func testLogger(t *testing.T) *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
+func recorderSnapshot(t *testing.T, recorder *Recorder) *Rollout {
+	t.Helper()
+	snapshot, err := recorder.Rollout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 func modelCtx() context.Context {
 	return agentcore.WithRunInfo(context.Background(), agentcore.RunInfo{Component: "model"})
 }
@@ -71,7 +80,7 @@ func TestTwoLayerRecording(t *testing.T) {
 	// Main call (model run info in context => main).
 	ctxMain := modelCtx()
 	resp, err := r.Complete(ctxMain, &agentcore.ProviderRequest{
-		Model: "gpt-5",
+		Model:    "gpt-5",
 		Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "read file"}},
 	})
 	if err != nil {
@@ -84,7 +93,7 @@ func TestTwoLayerRecording(t *testing.T) {
 	// Turn ends.
 	r.CompleteTurn()
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if len(ro.Turns) != 1 {
 		t.Fatalf("expected 1 turn, got %d", len(ro.Turns))
 	}
@@ -132,14 +141,14 @@ func TestTurnOutsideWindow(t *testing.T) {
 	r.SetInner(inner)
 
 	_, err := r.Complete(context.Background(), &agentcore.ProviderRequest{
-		Model: "gpt-5",
+		Model:    "gpt-5",
 		Messages: []agentcore.Message{{Role: agentcore.RoleUser, Content: "hi"}},
 	})
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if len(ro.Turns) != 1 {
 		t.Fatalf("expected 1 auto-created turn, got %d", len(ro.Turns))
 	}
@@ -183,7 +192,7 @@ func TestAuxKindAnnotation(t *testing.T) {
 
 	r.CompleteTurn()
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if len(ro.Turns) != 1 {
 		t.Fatalf("expected 1 turn, got %d", len(ro.Turns))
 	}
@@ -207,7 +216,7 @@ func TestParentIDLinkage(t *testing.T) {
 	if r.ID() == "" {
 		t.Fatal("expected a recorder ID")
 	}
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if ro.ParentID != "parent_abc" {
 		t.Fatalf("parent_id = %q, want %q", ro.ParentID, "parent_abc")
 	}
@@ -265,7 +274,7 @@ func TestRecordCompleteViaArbitraryProvider(t *testing.T) {
 	}
 	r.CompleteTurn()
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if len(ro.Turns) != 1 {
 		t.Fatalf("expected 1 turn, got %d", len(ro.Turns))
 	}
@@ -309,7 +318,7 @@ func TestReplayUsesMainInteraction(t *testing.T) {
 	r.RecordToolResult("c1", "matched", nil, 3)
 	r.CompleteTurn()
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 
 	engine := NewReplayEngine(ReplayConfig{
 		Provider: inner,
@@ -345,7 +354,7 @@ func TestRecordSubagentEvent(t *testing.T) {
 	r.RecordSubagentEvent(SubagentEdgeResult, "R_child", "sess_child", "done")
 	r.CompleteTurn()
 
-	ro := r.Rollout()
+	ro := recorderSnapshot(t, r)
 	if len(ro.Edges) != 2 {
 		t.Fatalf("expected 2 edges, got %d", len(ro.Edges))
 	}

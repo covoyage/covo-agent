@@ -15,7 +15,6 @@ import (
 
 	"github.com/covoyage/covo-agent/internal/session/sqlitefs"
 	"github.com/covoyage/covonaut/agentcore"
-	_ "modernc.org/sqlite" // pure-Go SQLite driver
 )
 
 // Store persists agent sessions and messages to SQLite.
@@ -52,9 +51,9 @@ func NewStore(dir string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	s := &Store{db: db, dir: dir}
-	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+	if err := retryWriterAdmission(context.Background(), func() error { return db.Ping() }); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("enable foreign keys: %w", err)
+		return nil, fmt.Errorf("connect sqlite: %w", err)
 	}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -152,18 +151,13 @@ const sessionSchema = `
 	`
 
 func (s *Store) migrate() error {
-	tx, err := s.db.Begin()
-	if err != nil {
+	if err := s.writeTx(context.Background(), func(tx *sql.Tx) error {
+		if err := repairSessionColumns(tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec(sessionSchema)
 		return err
-	}
-	defer tx.Rollback()
-	if err := repairSessionColumns(tx); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(sessionSchema); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+	}); err != nil {
 		return err
 	}
 
@@ -207,37 +201,32 @@ func (s *Store) migrateFTSTrigram() error {
 		return nil
 	}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	// Dropping the table also drops its triggers; migrate() recreates them
-	// with IF NOT EXISTS on the next open, but recreate them here so the
-	// store stays consistent within this migration.
-	for _, trg := range []string{"messages_ai", "messages_ad", "messages_au"} {
-		if _, err := tx.Exec(`DROP TRIGGER IF EXISTS ` + trg); err != nil {
+	return s.writeTx(context.Background(), func(tx *sql.Tx) error {
+		// Dropping the table also drops its triggers; migrate() recreates them
+		// with IF NOT EXISTS on the next open, but recreate them here so the
+		// store stays consistent within this migration.
+		for _, trg := range []string{"messages_ai", "messages_ad", "messages_au"} {
+			if _, err := tx.Exec(`DROP TRIGGER IF EXISTS ` + trg); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`DROP TABLE messages_fts`); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`DROP TABLE messages_fts`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`
+		if _, err := tx.Exec(`
 		CREATE VIRTUAL TABLE messages_fts USING fts5(
 			content, session_id UNINDEXED, role UNINDEXED,
 			content='messages', content_rowid='rowid',
 			tokenize='trigram'
 		)`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`
+			return err
+		}
+		if _, err := tx.Exec(`
 		INSERT INTO messages_fts(rowid, content, session_id, role)
 		SELECT rowid, content, session_id, role FROM messages`); err != nil {
-		return err
-	}
-	for _, trg := range []string{`
+			return err
+		}
+		for _, trg := range []string{`
 		CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
 			INSERT INTO messages_fts(rowid, content, session_id, role)
 			VALUES (new.rowid, new.content, new.session_id, new.role);
@@ -252,11 +241,12 @@ func (s *Store) migrateFTSTrigram() error {
 			INSERT INTO messages_fts(rowid, content, session_id, role)
 			VALUES (new.rowid, new.content, new.session_id, new.role);
 		END`} {
-		if _, err := tx.Exec(trg); err != nil {
-			return err
+			if _, err := tx.Exec(trg); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -268,14 +258,9 @@ func (s *Store) Save(ctx context.Context, key string, snap agentcore.StateSnapsh
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	// Upsert session
-	_, err = tx.ExecContext(ctx, `
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		// Upsert session
+		_, err := tx.ExecContext(ctx, `
 		INSERT INTO sessions (id, status, turn, total_tokens, updated_at)
 		VALUES (?, ?, ?, ?, unixepoch())
 		ON CONFLICT(id) DO UPDATE SET
@@ -284,30 +269,39 @@ func (s *Store) Save(ctx context.Context, key string, snap agentcore.StateSnapsh
 			total_tokens = excluded.total_tokens,
 			updated_at  = unixepoch()
 	`, key, string(snap.Status), snap.Turn, snap.TotalUsage.TotalTokens)
-	if err != nil {
-		return fmt.Errorf("upsert session: %w", err)
-	}
+		if err != nil {
+			return fmt.Errorf("upsert session: %w", err)
+		}
 
-	// Get current max seq for incremental append
-	var maxSeq int64
-	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id = ?`, key).Scan(&maxSeq)
+		// Get current max seq for incremental append
+		var maxSeq int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id = ?`, key).Scan(&maxSeq); err != nil {
+			return fmt.Errorf("read message sequence: %w", err)
+		}
 
-	// Append new messages
-	for i, msg := range snap.Messages {
-		seq := maxSeq + int64(i) + 1
-		content := msg.Content
-		tcJSON, _ := json.Marshal(msg.ToolCalls)
-		blocksJSON, _ := json.Marshal(msg.Blocks)
+		// Append new messages
+		for i, msg := range snap.Messages {
+			seq := maxSeq + int64(i) + 1
+			content := msg.Content
+			tcJSON, err := json.Marshal(msg.ToolCalls)
+			if err != nil {
+				return fmt.Errorf("encode tool calls: %w", err)
+			}
+			blocksJSON, err := json.Marshal(msg.Blocks)
+			if err != nil {
+				return fmt.Errorf("encode message blocks: %w", err)
+			}
 
-		if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 			INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		`, key, seq, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON)); err != nil {
-			return fmt.Errorf("insert message seq=%d: %w", seq, err)
+				return fmt.Errorf("insert message seq=%d: %w", seq, err)
+			}
 		}
-	}
 
-	return tx.Commit()
+		return nil
+	})
 }
 
 // Load restores a full state snapshot for a session.
@@ -376,8 +370,7 @@ func (s *Store) ResolveID(ctx context.Context, prefix string) (string, error) {
 
 // Delete removes a session and its messages.
 func (s *Store) Delete(ctx context.Context, key string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, key)
-	return err
+	return s.DeleteSession(ctx, key)
 }
 
 // List returns all session IDs.
@@ -453,37 +446,32 @@ func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 
 // SetTitle updates a session's title.
 func (s *Store) SetTitle(ctx context.Context, sessionID, title string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = ?, updated_at = unixepoch() WHERE id = ?`, title, sessionID)
-	return err
+	return s.execWrite(ctx, `UPDATE sessions SET title = ?, updated_at = unixepoch() WHERE id = ?`, title, sessionID)
 }
 
 // SetLabel updates a session's label.
 func (s *Store) SetLabel(ctx context.Context, sessionID, label string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET label = ?, updated_at = unixepoch() WHERE id = ?`, label, sessionID)
-	return err
+	return s.execWrite(ctx, `UPDATE sessions SET label = ?, updated_at = unixepoch() WHERE id = ?`, label, sessionID)
 }
 
 // SetSummary updates a session's auto-generated summary.
 func (s *Store) SetSummary(ctx context.Context, sessionID, summary string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET summary = ?, updated_at = unixepoch() WHERE id = ?`, summary, sessionID)
-	return err
+	return s.execWrite(ctx, `UPDATE sessions SET summary = ?, updated_at = unixepoch() WHERE id = ?`, summary, sessionID)
 }
 
 // CopyMessages copies all messages from source session to destination session.
 func (s *Store) CopyMessages(ctx context.Context, srcID, dstID string) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.execWrite(ctx, `
 		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
 		SELECT ?, seq, role, content, tool_name, tool_call_id, tool_calls, token_count
 		FROM messages WHERE session_id = ?
 		ORDER BY seq
 	`, dstID, srcID)
-	return err
 }
 
 // DeleteSession removes a session and cascades to messages.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
-	return err
+	return s.execWrite(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
 }
 
 // AppendMessage appends a single message to an existing session. Used for
@@ -492,55 +480,64 @@ func (s *Store) AppendMessage(ctx context.Context, sessionID string, msg agentco
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var maxSeq int64
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id = ?`, sessionID).Scan(&maxSeq)
-
 	content := msg.Content
-	tcJSON, _ := json.Marshal(msg.ToolCalls)
-	blocksJSON, _ := json.Marshal(msg.Blocks)
-
-	tx, err := s.db.BeginTx(ctx, nil)
+	tcJSON, err := json.Marshal(msg.ToolCalls)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode tool calls: %w", err)
 	}
-	defer tx.Rollback()
+	blocksJSON, err := json.Marshal(msg.Blocks)
+	if err != nil {
+		return fmt.Errorf("encode message blocks: %w", err)
+	}
 
-	// Ensure session row exists (lazy creation on first message)
-	_, _ = tx.ExecContext(ctx, `
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		// Ensure session row exists (lazy creation on first message)
+		if _, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO sessions (id, created_at, updated_at)
 		VALUES (?, unixepoch(), unixepoch())
-	`, sessionID)
+	`, sessionID); err != nil {
+			return fmt.Errorf("ensure session for message: %w", err)
+		}
 
-	_, err = tx.ExecContext(ctx, `
+		var maxSeq int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id = ?`, sessionID).Scan(&maxSeq); err != nil {
+			return fmt.Errorf("read message sequence: %w", err)
+		}
+
+		_, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, sessionID, maxSeq+1, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON))
-	if err != nil {
-		return fmt.Errorf("append message: %w", err)
-	}
+		if err != nil {
+			return fmt.Errorf("append message: %w", err)
+		}
 
-	// Touch session timestamp
-	_, _ = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = unixepoch() WHERE id = ?`, sessionID)
-
-	return tx.Commit()
+		// Touch session timestamp
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = unixepoch() WHERE id = ?`, sessionID); err != nil {
+			return fmt.Errorf("touch session: %w", err)
+		}
+		return nil
+	})
 }
 
 // EnsureSession creates a session row if it doesn't already exist.
 func (s *Store) EnsureSession(ctx context.Context, sessionID, cwd string) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO sessions (id, cwd, created_at, updated_at)
 		VALUES (?, ?, unixepoch(), unixepoch())
 	`, sessionID, cwd)
-	if err != nil {
-		return err
-	}
-	if cwd == "" {
-		return nil
-	}
-	_, err = s.db.ExecContext(ctx, `
+		if err != nil {
+			return err
+		}
+		if cwd == "" {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `
 		UPDATE sessions SET cwd = ? WHERE id = ? AND (cwd IS NULL OR cwd = '')
 	`, cwd, sessionID)
-	return err
+		return err
+	})
 }
 
 // LatestSessionID returns the most recently updated non-empty session for cwd.
@@ -568,11 +565,10 @@ func (s *Store) LatestSessionID(ctx context.Context, cwd string) (string, error)
 
 // EnsureSessionWithParent creates a session row with a parent_id reference.
 func (s *Store) EnsureSessionWithParent(ctx context.Context, sessionID, parentID string) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.execWrite(ctx, `
 		INSERT OR IGNORE INTO sessions (id, parent_id, created_at, updated_at)
 		VALUES (?, ?, unixepoch(), unixepoch())
 	`, sessionID, parentID)
-	return err
 }
 
 // MessageCount returns the number of messages in a session.

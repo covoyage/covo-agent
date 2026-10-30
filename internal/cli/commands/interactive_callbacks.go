@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/covoyage/covonaut/agentcore"
 	"github.com/covoyage/covonaut/tui/chat"
 
 	"github.com/covoyage/covo-agent/internal/agent"
+	"github.com/covoyage/covo-agent/internal/agent/approval"
 	"github.com/covoyage/covo-agent/internal/cli/commands/shared"
 	"github.com/covoyage/covo-agent/internal/diffrender"
 	agentui "github.com/covoyage/covo-agent/internal/tui"
@@ -22,6 +24,7 @@ func (s *interactiveSession) wirePermissionGate() {
 	s.permissionGate = NewPermissionGate(s.app)
 	s.permissionGate.YoloMode = shared.RuntimeState.SessionYolo()
 	s.agent.SetPermissionChecker(s.permissionGate.Checker())
+	s.bindHumanCheckpoint(s.agent)
 
 	// Wire pre-edit diff approval: when the agent attempts to modify files,
 	// show a diff and ask the user to approve before the tool runs.
@@ -66,6 +69,34 @@ func (s *interactiveSession) checkPreEditDiff(ctx context.Context, toolName, fil
 // wireApprovalOverlay anchors the approval picker overlay near the bottom of
 // the screen so approval feels inline.
 func (s *interactiveSession) wireApprovalOverlay() {
+	s.permissionGate.showHumanCheckpointOverlay = func(prompt string, onChoose func(approval.HumanCheckpointChoice), onCancel func()) func() {
+		host := loadUIBus().Host()
+		if host == nil {
+			onCancel()
+			return nil
+		}
+		var overlay chat.OverlayRef
+		var once sync.Once
+		dismiss := func() {
+			once.Do(func() {
+				if overlay != nil {
+					host.RemoveOverlay(overlay)
+				}
+				host.Focus(loadUIBus().Editor())
+			})
+		}
+		picker := agentpanels.NewHumanCheckpointPicker(prompt, func(choice agentpanels.ApprovalChoice) {
+			switch choice {
+			case agentpanels.ChoiceOnce:
+				onChoose(approval.HumanAccept)
+			case agentpanels.ChoiceDeny:
+				onChoose(approval.HumanDecline)
+			}
+		}, onCancel)
+		overlay = agentui.NewAnchoredOverlay(picker, 4, 50, 50, 50, 25)
+		host.PushOverlay(overlay)
+		return dismiss
+	}
 	s.permissionGate.showApprovalOverlay = func(prompt string, onChoose func(ApprovalChoice), onCancel func()) {
 		host := loadUIBus().Host()
 		if host == nil {
@@ -97,6 +128,7 @@ func (s *interactiveSession) wireApprovalOverlay() {
 // handleHistoryJump opens the rewind dialog so the user can jump back to an
 // earlier conversation turn (double-ESC on an empty, idle editor).
 func (s *interactiveSession) handleHistoryJump() {
+	s.invalidateAutomaticWork()
 	ag := s.agentRuntime.Core()
 	if ag == nil {
 		return

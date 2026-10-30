@@ -39,6 +39,27 @@ func TestApprovalPickerNavigationWraps(t *testing.T) {
 	}
 }
 
+func TestHumanCheckpointPickerHasNoReusableGrantAndDefaultsToDecline(t *testing.T) {
+	for _, key := range []string{"s", "a"} {
+		var got ApprovalChoice
+		picker := NewHumanCheckpointPicker("fresh?", func(choice ApprovalChoice) { got = choice }, nil)
+		picker.Update(core.KeyMsg{Data: key})
+		if got != "" {
+			t.Fatal("fresh picker offered a reusable grant")
+		}
+		picker.Update(core.KeyMsg{Data: "enter"})
+		if got != ChoiceDeny {
+			t.Fatal("fresh picker did not default to decline")
+		}
+	}
+	var got ApprovalChoice
+	picker := NewHumanCheckpointPicker("fresh?", func(choice ApprovalChoice) { got = choice }, nil)
+	picker.Update(core.KeyMsg{Data: "y"})
+	if got != ChoiceOnce || len(picker.options()) != 2 {
+		t.Fatal("fresh picker does not have accept-once/decline only")
+	}
+}
+
 func TestApprovalPickerCancel(t *testing.T) {
 	cancelled := false
 	picker := NewApprovalPicker("approve?", nil, func() { cancelled = true })

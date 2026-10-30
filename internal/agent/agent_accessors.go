@@ -3,10 +3,13 @@ package agent
 import (
 	"context"
 
+	"github.com/covoyage/covo-agent/internal/agent/approval"
 	"github.com/covoyage/covo-agent/internal/evolution"
 	"github.com/covoyage/covo-agent/internal/goal"
 	"github.com/covoyage/covo-agent/internal/hunk"
+	"github.com/covoyage/covo-agent/internal/inbox"
 	"github.com/covoyage/covo-agent/internal/kanban"
+	"github.com/covoyage/covo-agent/internal/lifecycle"
 	"github.com/covoyage/covo-agent/internal/session"
 	agenttools "github.com/covoyage/covo-agent/internal/tools"
 	toolscommitments "github.com/covoyage/covo-agent/internal/tools/commitments"
@@ -22,8 +25,27 @@ func (ca *CovoAgent) Core() *agentcore.Agent {
 	return ca.core
 }
 
+func (ca *CovoAgent) InboxStore() *inbox.Store { return ca.agentTools.InboxStore() }
+
+// WallTiming returns the latest completed run and turn summaries. Zero values
+// indicate that no corresponding scope has completed. Only two values are retained.
+func (ca *CovoAgent) WallTiming() (run, turn lifecycle.TimingEvent) {
+	if ca.requestObserver == nil {
+		return run, turn
+	}
+	ca.requestObserver.mu.Lock()
+	defer ca.requestObserver.mu.Unlock()
+	return ca.requestObserver.lastRun, ca.requestObserver.lastTurn
+}
+
 func (ca *CovoAgent) SetPermissionChecker(checker func(ctx context.Context, toolName string, args []byte) bool) {
 	ca.permissionChecker = checker
+}
+
+// SetHumanCheckpointRequester is opt-in host wiring and is not inherited by
+// spawned agents or inferred from an ordinary permission checker.
+func (ca *CovoAgent) SetHumanCheckpointRequester(requester approval.HumanCheckpointRequester) {
+	ca.humanCheckpointRequester = requester
 }
 
 // SetPreEditDiffChecker installs a callback that is invoked before

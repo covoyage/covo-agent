@@ -18,6 +18,9 @@ type Hook struct {
 
 // NewHook creates a lifecycle hook that records agent events into a Rollout.
 func NewHook(recorder *Recorder, store *Store, logger *slog.Logger) *Hook {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Hook{
 		recorder: recorder,
 		store:    store,
@@ -27,28 +30,49 @@ func NewHook(recorder *Recorder, store *Store, logger *slog.Logger) *Hook {
 
 func (h *Hook) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunContext) error {
 	h.recorder.BeginTurn()
-	return nil
+	return h.recorder.Err()
+}
+
+func (h *Hook) BeforeModelCall(context.Context, *agentcore.AgentRunContext, *agentcore.ModelCallContext) error {
+	return h.recorder.Err()
 }
 
 func (h *Hook) AfterTurn(ctx context.Context, arc *agentcore.AgentRunContext, info agentcore.TurnInfo) {
-	h.recorder.CompleteTurn()
+	if err := h.recorder.CompleteTurn(); err != nil {
+		h.logger.Error("complete rollout turn", "error", err)
+	}
 }
 
 func (h *Hook) AfterToolExecution(ctx context.Context, arc *agentcore.AgentRunContext, tec *agentcore.ToolExecutionContext) {
 	if tec == nil {
 		return
 	}
-	h.recorder.RecordToolResultsBatch(tec.Results)
+	if err := h.recorder.RecordToolResultsBatch(tec.Results); err != nil {
+		h.logger.Error("persist rollout tool results", "error", err)
+	}
 }
 
 func (h *Hook) AfterAgentRun(ctx context.Context, arc *agentcore.AgentRunContext, output string, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalWriteTimeout)
+	defer cancel()
 	if err != nil {
-		h.recorder.SetError(err)
+		if recordErr := h.recorder.SetError(err); recordErr != nil {
+			h.logger.Error("record rollout run error", "error", recordErr)
+		}
 	}
-	h.recorder.MarkComplete()
-	r := h.recorder.Rollout()
-
-	if h.store != nil {
+	if err := h.recorder.MarkComplete(); err != nil {
+		h.logger.Error("finalize rollout", "error", err)
+	}
+	if flushErr := h.recorder.Flush(ctx); flushErr != nil {
+		h.logger.Error("flush rollout", "error", flushErr)
+		return
+	}
+	if h.store != nil && h.recorder.store == nil {
+		r, err := h.recorder.Rollout()
+		if err != nil {
+			h.logger.Error("snapshot rollout", "error", err)
+			return
+		}
 		if err := h.store.Save(ctx, r); err != nil {
 			h.logger.Error("failed to save rollout",
 				"id", r.ID,

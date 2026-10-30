@@ -9,6 +9,7 @@ package sqlitefs
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -164,8 +165,16 @@ func BuildDSN(dir string) string {
 	mode := EffectiveJournalMode(dir)
 	busyTimeout := 5000 // 5 seconds
 
-	return fmt.Sprintf("file:%s?_journal_mode=%s&_busy_timeout=%d",
-		dbPath, mode.DSNParam(), busyTimeout)
+	params := url.Values{
+		"_pragma": {
+			fmt.Sprintf("busy_timeout(%d)", busyTimeout),
+			"journal_mode(" + mode.DSNParam() + ")",
+			"foreign_keys(1)",
+		},
+		"_txlock": {"immediate"},
+	}
+	escapedPath := (&url.URL{Path: filepath.ToSlash(dbPath)}).EscapedPath()
+	return "file:" + escapedPath + "?" + params.Encode()
 }
 
 // IsNetworkMount is a convenience function that returns true if the path

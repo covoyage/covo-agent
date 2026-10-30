@@ -38,7 +38,7 @@ func redirectDescriptor(descriptor int, writer io.Writer) (func() error, error) 
 	pipeWriter.Close()
 	done := make(chan error, 1)
 	go func() {
-		_, err := io.Copy(writer, reader)
+		_, err := io.Copy(stderrLogWriter{writer}, reader)
 		if err != nil {
 			_, _ = io.Copy(io.Discard, reader)
 		}

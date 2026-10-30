@@ -36,6 +36,8 @@ func TestAgentRuntimeReplacePreservesStateAndRunsHooksAfterPublication(t *testin
 		t.Fatalf("create initial agent: %v", err)
 	}
 	initial.Core().State().AddMessage(agentcore.Message{Role: agentcore.RoleUser, Content: "preserve me"})
+	initial.SessionManager().EnsureCurrentSession(context.Background(), homeDir)
+	sessionID := initial.SessionManager().CurrentID()
 
 	runtime := NewAgentRuntime(factory, initial)
 	t.Cleanup(runtime.Close)
@@ -58,6 +60,9 @@ func TestAgentRuntimeReplacePreservesStateAndRunsHooksAfterPublication(t *testin
 	}
 	if replacement.Snapshot == nil {
 		t.Fatal("preserving replacement did not expose a snapshot")
+	}
+	if replacement.Agent.SessionManager().CurrentID() != sessionID {
+		t.Fatal("preserving replacement changed the inbox/queue owning session")
 	}
 	messages := replacement.Core.State().Messages()
 	found := false
@@ -100,5 +105,8 @@ func TestAgentRuntimeReplaceWithoutStateStartsFresh(t *testing.T) {
 	runtime.Close()
 	if runtime.Current() != nil || runtime.Core() != nil {
 		t.Fatal("Close did not clear runtime pointers")
+	}
+	if _, err := runtime.Replace(request, false); err == nil || runtime.Current() != nil {
+		t.Fatal("closed runtime was reopened by a late submission")
 	}
 }

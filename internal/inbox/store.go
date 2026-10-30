@@ -8,8 +8,10 @@
 package inbox
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -28,12 +30,16 @@ type Message struct {
 
 // Store is a SQLite-backed inbox queue.
 type Store struct {
-	mu     sync.Mutex
-	db     *sql.DB
-	dir    string
-	ownsDB bool
-	gcStop chan struct{}
-	gcDone chan struct{}
+	mu        sync.Mutex
+	db        *sql.DB
+	dir       string
+	ownsDB    bool
+	gcStop    chan struct{}
+	gcDone    chan struct{}
+	filename  string
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewStore opens (or creates) an inbox database at <dir>/inbox.db and starts
@@ -43,8 +49,7 @@ func NewStore(dir string, maxAge time.Duration) (*Store, error) {
 	if maxAge <= 0 {
 		maxAge = 7 * 24 * time.Hour
 	}
-	dsn := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000", dir+"/inbox.db")
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openDeliveryDatabase(filepath.Join(dir, "inbox.db"))
 	if err != nil {
 		return nil, fmt.Errorf("inbox: open sqlite: %w", err)
 	}
@@ -78,25 +83,41 @@ func finishOpen(db *sql.DB, dir string, maxAge time.Duration, ownsDB bool) (*Sto
 		}
 		return nil, fmt.Errorf("inbox: migrate: %w", err)
 	}
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&s.filename); err != nil {
+		if ownsDB {
+			db.Close()
+		}
+		return nil, fmt.Errorf("inbox: resolve delivery database: %w", err)
+	}
 	go s.gcLoop(maxAge)
 	return s, nil
 }
 
 // Close stops the GC goroutine and closes the database if owned.
 func (s *Store) Close() error {
-	close(s.gcStop)
-	<-s.gcDone
-	if s.ownsDB {
-		return s.db.Close()
-	}
-	return nil
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		close(s.gcStop)
+		s.mu.Unlock()
+		<-s.gcDone
+		if s.ownsDB {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // DB returns the underlying database for advanced queries.
 func (s *Store) DB() *sql.DB { return s.db }
 
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 		CREATE TABLE IF NOT EXISTS inbox (
 			id                   INTEGER PRIMARY KEY AUTOINCREMENT,
 			recipient_session_id TEXT NOT NULL,
@@ -108,12 +129,47 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_inbox_recipient ON inbox(recipient_session_id, status);
 		CREATE INDEX IF NOT EXISTS idx_inbox_created   ON inbox(created_at);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(`PRAGMA table_info(inbox)`)
+	if err != nil {
+		return err
+	}
+	hasScope := false
+	for rows.Next() {
+		var cid, notNull, primary int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primary); err != nil {
+			rows.Close()
+			return err
+		}
+		hasScope = hasScope || name == "wake_scope"
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if !hasScope {
+		if _, err := tx.Exec(`ALTER TABLE inbox ADD COLUMN wake_scope TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inbox_wake ON inbox(recipient_session_id,wake_scope,status)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Send enqueues a message for the recipient session. Returns the message ID.
 // The recipient need not exist or be active — delivery is decoupled.
 func (s *Store) Send(recipientSessionID, senderSessionID, message string) (int64, error) {
+	return s.SendScoped(recipientSessionID, senderSessionID, message, "")
+}
+
+func (s *Store) SendScoped(recipientSessionID, senderSessionID, message, scope string) (int64, error) {
 	if recipientSessionID == "" {
 		return 0, fmt.Errorf("inbox: recipient_session_id is required")
 	}
@@ -122,9 +178,23 @@ func (s *Store) Send(recipientSessionID, senderSessionID, message string) (int64
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(
-		`INSERT INTO inbox(recipient_session_id, sender_session_id, message, created_at, status) VALUES(?, ?, ?, ?, 'pending')`,
-		recipientSessionID, senderSessionID, message, time.Now().Unix(),
+	db := s.db
+	if s.closed {
+		if s.filename == "" {
+			return 0, fmt.Errorf("inbox: closed nonpersistent database cannot receive results")
+		}
+		var err error
+		db, err = openDeliveryDatabase(s.filename)
+		if err != nil {
+			return 0, err
+		}
+		defer db.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := db.ExecContext(ctx,
+		`INSERT INTO inbox(recipient_session_id, sender_session_id, message, created_at, status,wake_scope) VALUES(?, ?, ?, ?, 'pending',?)`,
+		recipientSessionID, senderSessionID, message, time.Now().Unix(), scope,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("inbox: send: %w", err)

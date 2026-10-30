@@ -23,11 +23,12 @@ const (
 
 // ApprovalPicker is an inline selector for tool approval.
 type ApprovalPicker struct {
-	mu       sync.RWMutex
-	prompt   string
-	selected int
-	onChoose func(ApprovalChoice)
-	onCancel func()
+	mu        sync.RWMutex
+	prompt    string
+	selected  int
+	onChoose  func(ApprovalChoice)
+	onCancel  func()
+	humanOnly bool
 }
 
 type approvalOption struct {
@@ -46,6 +47,17 @@ func approvalOptions() []approvalOption {
 
 func NewApprovalPicker(prompt string, onChoose func(ApprovalChoice), onCancel func()) *ApprovalPicker {
 	return &ApprovalPicker{prompt: prompt, onChoose: onChoose, onCancel: onCancel}
+}
+
+func NewHumanCheckpointPicker(prompt string, onChoose func(ApprovalChoice), onCancel func()) *ApprovalPicker {
+	return &ApprovalPicker{prompt: prompt, onChoose: onChoose, onCancel: onCancel, humanOnly: true, selected: 1}
+}
+
+func (picker *ApprovalPicker) options() []approvalOption {
+	if picker.humanOnly {
+		return []approvalOption{{label: i18n.T("approval.human_accept"), desc: i18n.T("approval.human_accept_desc")}, {label: i18n.T("approval.deny"), desc: i18n.T("approval.deny_desc")}}
+	}
+	return approvalOptions()
 }
 
 func (picker *ApprovalPicker) Render(width int64) []string {
@@ -70,13 +82,17 @@ func (picker *ApprovalPicker) Render(width int64) []string {
 		return panelBackground + palette.BorderAccent.Render("║") + " " + text + strings.Repeat(" ", padding) + palette.BorderAccent.Render(" ║") + backgroundReset
 	}
 
+	title := i18n.T("approval.required")
+	if picker.humanOnly {
+		title = i18n.T("approval.human_required")
+	}
 	body := []string{
 		borderTop,
-		borderLine(palette.Accent.Render(i18n.T("approval.required"))),
+		borderLine(palette.Accent.Render(title)),
 		borderLine(palette.Dim.Render(core.TruncateToWidth(picker.prompt, int64(panelWidth-4), "…"))),
 		borderLine(""),
 	}
-	for index, option := range approvalOptions() {
+	for index, option := range picker.options() {
 		radio := palette.Dim.Render("(○)")
 		label := palette.Dim.Render(option.label)
 		if index == picker.selected {
@@ -85,9 +101,13 @@ func (picker *ApprovalPicker) Render(width int64) []string {
 		}
 		body = append(body, borderLine("  "+radio+" "+label+"  "+palette.Dim.Render(option.desc)))
 	}
+	navigation := i18n.T("approval.navigation")
+	if picker.humanOnly {
+		navigation = i18n.T("approval.human_navigation")
+	}
 	body = append(body,
 		borderLine(""),
-		borderLine(palette.Dim.Render(i18n.T("approval.navigation"))),
+		borderLine(palette.Dim.Render(navigation)),
 		borderBottom,
 	)
 	return body
@@ -115,11 +135,19 @@ func (picker *ApprovalPicker) Update(message core.Msg) core.Cmd {
 		case "y", "Y":
 			picker.selectAndConfirm(0)
 		case "s", "S":
-			picker.selectAndConfirm(1)
+			if !picker.humanOnly {
+				picker.selectAndConfirm(1)
+			}
 		case "a", "A":
-			picker.selectAndConfirm(2)
+			if !picker.humanOnly {
+				picker.selectAndConfirm(2)
+			}
 		case "n", "N", "d", "D":
-			picker.selectAndConfirm(3)
+			if picker.humanOnly {
+				picker.selectAndConfirm(1)
+			} else {
+				picker.selectAndConfirm(3)
+			}
 		}
 	}
 	return nil
@@ -130,9 +158,9 @@ func (picker *ApprovalPicker) move(delta int) {
 	defer picker.mu.Unlock()
 	picker.selected += delta
 	if picker.selected < 0 {
-		picker.selected = len(approvalOptions()) - 1
+		picker.selected = len(picker.options()) - 1
 	}
-	if picker.selected >= len(approvalOptions()) {
+	if picker.selected >= len(picker.options()) {
 		picker.selected = 0
 	}
 }
@@ -151,6 +179,9 @@ func (picker *ApprovalPicker) confirm() {
 	picker.mu.RUnlock()
 
 	choices := []ApprovalChoice{ChoiceOnce, ChoiceSession, ChoiceAlways, ChoiceDeny}
+	if picker.humanOnly {
+		choices = []ApprovalChoice{ChoiceOnce, ChoiceDeny}
+	}
 	if onChoose != nil && selected >= 0 && selected < len(choices) {
 		onChoose(choices[selected])
 	}

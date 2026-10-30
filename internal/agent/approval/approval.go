@@ -17,7 +17,7 @@ type Config struct {
 	// Mode: "manual", "smart", or "off"
 	Mode string
 
-	// YoloMode bypasses all approval when true.
+	// YoloMode bypasses ordinary approval, never hard denies or prompt_user.
 	YoloMode bool
 
 	// CronMode: "deny" or "approve". When "deny", the system treats itself
@@ -58,6 +58,8 @@ type ApprovalEvent struct {
 
 // Decision is the outcome of an approval check.
 type Decision struct {
+	// RequiresHuman never falls through to ordinary reusable approval.
+	RequiresHuman    bool   `json:"requires_human,omitempty"`
 	Approved         bool   `json:"approved"`
 	RequiresApproval bool   `json:"requires_approval,omitempty"`
 	Hardline         bool   `json:"hardline,omitempty"`
@@ -360,7 +362,7 @@ func (s *System) firePostApproval(event ApprovalEvent) {
 // Pipeline:
 //  1. Hardline check (unconditional block)
 //  2. Sudo stdin guard (unconditional block)
-//  3. Policy deny (explicit deny rules, overrides YOLO)
+//  3. Policy deny / fresh-human checkpoint (overrides automatic approvals)
 //  4. YOLO / mode=off bypass
 //  5. Policy allow (explicit allow rules skip pattern detection)
 //  6. Pattern detection
@@ -384,7 +386,7 @@ func (s *System) CheckCommand(ctx context.Context, command, sessionKey string) *
 		return &d
 	}
 
-	// 3. Policy deny (explicit deny rules — blocks even in YOLO mode)
+	// 3. Denies and fresh-human requirements precede every automatic bypass.
 	if d := s.CheckPolicy(command); d != nil && !d.Approved {
 		return d
 	}

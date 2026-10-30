@@ -95,9 +95,14 @@ func (ca *CovoAgent) IsPlanMode() bool {
 
 // ExecutionPhase returns the current execution phase.
 func (ca *CovoAgent) ExecutionPhase() ExecutionPhase {
+	phase, _ := ca.ExecutionIdentity()
+	return phase
+}
+
+func (ca *CovoAgent) ExecutionIdentity() (ExecutionPhase, uint64) {
 	ca.phaseMu.RLock()
 	defer ca.phaseMu.RUnlock()
-	return ca.executionPhase
+	return ca.executionPhase, ca.phaseVersion
 }
 
 // SetExecutionPhase transitions between Plan and Act modes.
@@ -110,6 +115,13 @@ func (ca *CovoAgent) ExecutionPhase() ExecutionPhase {
 // the LLM sees the updated tool list on the next model call.
 func (ca *CovoAgent) SetExecutionPhase(phase ExecutionPhase) {
 	ca.phaseMu.Lock()
+	current := ca.executionPhase
+	if current == "" {
+		current = PhaseAct
+	}
+	if current != phase {
+		ca.phaseVersion++
+	}
 	ca.executionPhase = phase
 	ca.phaseMu.Unlock()
 

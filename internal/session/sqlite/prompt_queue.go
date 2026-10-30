@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -19,44 +20,40 @@ func (s *Store) SavePromptQueue(ctx context.Context, sessionID string, entries [
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin prompt queue tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	if len(entries) > 0 {
-		if _, err := tx.ExecContext(ctx, `
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		if len(entries) > 0 {
+			if _, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO sessions (id, created_at, updated_at)
 			VALUES (?, unixepoch(), unixepoch())
 		`, sessionID); err != nil {
-			return fmt.Errorf("ensure session for prompt queue: %w", err)
+				return fmt.Errorf("ensure session for prompt queue: %w", err)
+			}
 		}
-	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_queue WHERE session_id = ?`, sessionID); err != nil {
-		return fmt.Errorf("clear prompt queue: %w", err)
-	}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_queue WHERE session_id = ?`, sessionID); err != nil {
+			return fmt.Errorf("clear prompt queue: %w", err)
+		}
 
-	for i, entry := range entries {
-		srcJSON, _ := json.Marshal(entry.SourceIDs)
-		combined := 0
-		if entry.Combined {
-			combined = 1
-		}
-		queuedAt := entry.QueuedAt
-		if queuedAt.IsZero() {
-			queuedAt = time.Now()
-		}
-		if _, err := tx.ExecContext(ctx, `
+		for i, entry := range entries {
+			srcJSON, _ := json.Marshal(entry.SourceIDs)
+			combined := 0
+			if entry.Combined {
+				combined = 1
+			}
+			queuedAt := entry.QueuedAt
+			if queuedAt.IsZero() {
+				queuedAt = time.Now()
+			}
+			if _, err := tx.ExecContext(ctx, `
 			INSERT INTO prompt_queue (session_id, seq, id, text, queued_at, combined, source_ids)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`, sessionID, i, entry.ID, entry.Text, queuedAt.UnixMilli(), combined, string(srcJSON)); err != nil {
-			return fmt.Errorf("insert prompt queue seq=%d: %w", i, err)
+				return fmt.Errorf("insert prompt queue seq=%d: %w", i, err)
+			}
 		}
-	}
 
-	return tx.Commit()
+		return nil
+	})
 }
 
 // LoadPromptQueue returns the persisted prompt queue for a session, ordered by seq.

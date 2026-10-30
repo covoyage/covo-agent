@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -29,15 +28,11 @@ func TestTrajectoryAfterHookRedactsPersistedResults(t *testing.T) {
 	}
 }
 
-func TestTrajectoryBeforeHookRedactsPersistedInput(t *testing.T) {
+func TestAcceptedPromptRedactsPersistedInput(t *testing.T) {
 	ca := &CovoAgent{trajectory: NewTrajectoryRecorder("test-model", "", t.TempDir())}
 
-	hook := ca.trajectoryBeforeHook()
-	args, _ := json.Marshal("echo " + redactTestSecret)
-	err := hook(context.Background(), &agentcore.HookContext{ToolName: "user", Arguments: args})
-	if err != nil {
-		t.Fatalf("hook: %v", err)
-	}
+	hook := &acceptedHistoryHook{ca: ca}
+	hook.AfterMessagePersist(context.Background(), nil, agentcore.Message{Role: agentcore.RoleUser, Content: "echo " + redactTestSecret})
 
 	entries := ca.trajectory.Snapshot()
 	if len(entries) != 1 {

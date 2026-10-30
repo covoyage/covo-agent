@@ -397,7 +397,7 @@ func (ca *CovoAgent) shellHookBeforeHook() agentcore.BeforeHook {
 			ToolName:  hc.ToolName,
 			ToolInput: args,
 			SessionID: ca.sessionMgr.CurrentID(),
-			Cwd:       ca.homeDir,
+			Cwd:       ca.workDir,
 		})
 		if result != nil && result.Blocked {
 			return fmt.Errorf("shell hook blocked: %s", result.Reason)
@@ -416,10 +416,6 @@ func (ca *CovoAgent) trajectoryBeforeHook() agentcore.BeforeHook {
 			var content string
 			json.Unmarshal(hc.Arguments, &content)
 			ca.trajectory.RecordSystem(RedactSensitiveTextForce(content))
-		case "user":
-			var content string
-			json.Unmarshal(hc.Arguments, &content)
-			ca.trajectory.RecordUser(RedactSensitiveTextForce(content))
 		}
 		return nil
 	}
@@ -442,18 +438,25 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 		}
 		requiresApproval := approval.RequiresApproval(ctx, hc.ToolName, hc.Arguments)
 		policyAsk := false
+		var checkpoint *approval.Decision
+		var checkpointCommand string
 		// Step 1: Approval system pattern check (for bash/process commands)
 		if hc.ToolName == "bash" || hc.ToolName == "process" {
 			var args struct {
 				Command string `json:"command"`
+				Action  string `json:"action"`
 			}
 			json.Unmarshal(hc.Arguments, &args)
-			if args.Command != "" && ca.approvalSystem != nil {
+			if args.Command != "" && ca.approvalSystem != nil && (hc.ToolName == "bash" || args.Action == "spawn") {
 				decision := ca.approvalSystem.CheckCommand(ctx, args.Command, "")
+				if decision.RequiresHuman {
+					checkpoint = decision
+					checkpointCommand = args.Command
+				}
 				if decision.Approved {
 					requiresApproval = false
 				}
-				if !decision.Approved {
+				if !decision.Approved && !decision.RequiresHuman {
 					if !decision.RequiresApproval {
 						return fmt.Errorf("approval denied: %s", decision.Message)
 					}
@@ -502,6 +505,9 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 		}
 
 		// Step 2: TUI permission gate (for all dangerous tools)
+		if checkpoint != nil {
+			return ca.requireHumanCheckpoint(ctx, hc, checkpoint.Description, checkpointCommand)
+		}
 		if ca.mode.IsCyberFamily() && hc.ToolName == "remote_node_exec" && ca.permissionChecker == nil &&
 			ca.approvalSystem != nil && ca.approvalSystem.IsNonInteractive() {
 			return fmt.Errorf("remote_node_exec needs an explicit tool policy in non-interactive cyber sessions")
@@ -514,6 +520,11 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 		}
 		if policyAsk {
 			ctx = approval.WithRequiredApproval(ctx)
+		}
+		var endWait func(time.Time)
+		if ca.requestObserver != nil {
+			endWait = ca.requestObserver.enter(wallApproval)
+			defer func() { endWait(time.Now()) }()
 		}
 		if !ca.permissionChecker(ctx, hc.ToolName, hc.Arguments) {
 			return fmt.Errorf("tool %q rejected by user", hc.ToolName)

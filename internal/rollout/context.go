@@ -14,8 +14,8 @@ func WithInteractionKind(ctx context.Context, kind string) context.Context {
 	return context.WithValue(ctx, interactionKindKey{}, kind)
 }
 
-// interactionKindFromContext returns the annotated interaction kind, if any.
-func interactionKindFromContext(ctx context.Context) (string, bool) {
+// InteractionKindFromContext returns the annotated interaction kind, if any.
+func InteractionKindFromContext(ctx context.Context) (string, bool) {
 	v, ok := ctx.Value(interactionKindKey{}).(string)
 	return v, ok && v != ""
 }

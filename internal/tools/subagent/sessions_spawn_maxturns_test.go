@@ -182,7 +182,7 @@ func TestSpawnPanicDoesNotLeakRunningEntry(t *testing.T) {
 	tool := BuildSessionsSpawnTool(runner, nil,
 		func() []string { return nil },
 		func() []agentcore.Message { return nil },
-		registry, func(childID, task, output string, err error) {
+		registry, func(_ context.Context, childID, task, output string, err error) {
 			completed <- childID
 		})
 

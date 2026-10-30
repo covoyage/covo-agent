@@ -21,6 +21,7 @@ func (s *interactiveSession) prepareAgent(newCA *agent.CovoAgent) {
 	}
 	if s.permissionGate != nil {
 		newCA.SetPermissionChecker(s.permissionGate.Checker())
+		s.bindHumanCheckpoint(newCA)
 		s.permissionGate.YoloMode = shared.RuntimeState.SessionYolo()
 	}
 	mode := agent.PermissionMode(shared.RuntimeState.PermissionMode())

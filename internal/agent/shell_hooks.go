@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,7 +83,11 @@ type ShellHookSpec struct {
 	Matcher         string         `json:"matcher,omitempty"`
 	Timeout         time.Duration  `json:"-"`
 	Async           bool           `json:"async,omitempty"`
+	ContentPaths    []string       `json:"content_paths,omitempty"`
 	compiledMatcher *regexp.Regexp `json:"-"`
+	contentRoot     string
+	contentKey      string
+	bindingKey      string
 }
 
 // normalizeEvent canonicalizes an event name so both Claude Code camelCase
@@ -250,6 +256,7 @@ func (m *ShellHookManager) StartHotReload(workDir string, extraPaths ...string) 
 		return // already running
 	}
 	m.hotReloadStop = make(chan struct{})
+	m.workDir = workDir
 	paths := make([]string, 0, 1+len(extraPaths))
 	paths = append(paths, filepath.Join(workDir, ".covo-agent-hooks.json"))
 	paths = append(paths, extraPaths...)
@@ -345,43 +352,17 @@ func (m *ShellHookManager) loadHooksForReload(paths []string) (map[string][]*She
 	newRegistered := make(map[string]bool)
 
 	register := func(entry map[string]any) {
-		spec := &ShellHookSpec{Timeout: defaultHookTimeout}
-		event, ok := entry["event"].(string)
-		if !ok {
+		spec, err := shellHookSpecFromConfig(entry)
+		if err == nil {
+			err = m.prepareHook(spec)
+		}
+		if err != nil {
+			slog.Warn("shell hook reload registration rejected", "error", err)
 			return
 		}
-		spec.Event = normalizeEvent(event)
-		cmd, ok := entry["command"].(string)
-		if !ok {
-			return
-		}
-		spec.Command = cmd
-		if matcher, ok := entry["matcher"].(string); ok {
-			spec.Matcher = strings.TrimSpace(matcher)
-		}
-		if timeout, ok := entry["timeout"].(float64); ok {
-			spec.Timeout = time.Duration(timeout) * time.Second
-		}
-		if async, ok := entry["async"].(bool); ok {
-			spec.Async = async
-		}
 
-		// Normalize timeout (mirror Register).
-		if spec.Timeout <= 0 {
-			spec.Timeout = defaultHookTimeout
-		}
-		if spec.Timeout > maxHookTimeout {
-			spec.Timeout = maxHookTimeout
-		}
-		if spec.Matcher != "" {
-			spec.compiledMatcher = compileMatcher(spec.Matcher)
-		}
-
-		key := fmt.Sprintf("%s:%s:%s", spec.Event, spec.Matcher, spec.Command)
+		key := shellHookKey(spec)
 		if newRegistered[key] {
-			return
-		}
-		if !m.autoAccept && !m.IsAllowlisted(spec.Event, spec.Command) {
 			return
 		}
 		newHooks[spec.Event] = append(newHooks[spec.Event], spec)
@@ -449,12 +430,23 @@ func (m *ShellHookManager) getBreaker(key string) *circuitBreaker {
 func (m *ShellHookManager) loadAllowlist() {
 	data, err := os.ReadFile(m.allowlistPath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Warn("shell hook allowlist could not be read", "error", err)
+		}
 		return
 	}
-	json.Unmarshal(data, &m.allowlist)
+	var allowlist map[string]map[string]bool
+	if err := json.Unmarshal(data, &allowlist); err != nil || allowlist == nil {
+		slog.Warn("shell hook allowlist is invalid; no command approvals loaded", "error", err)
+		return
+	}
+	m.allowlist = allowlist
 }
 
 func (m *ShellHookManager) saveAllowlist() error {
+	if err := os.MkdirAll(filepath.Dir(m.allowlistPath), 0o700); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(m.allowlist, "", "  ")
 	if err != nil {
 		return err
@@ -472,16 +464,31 @@ func (m *ShellHookManager) IsAllowlisted(event, command string) bool {
 }
 
 func (m *ShellHookManager) RecordAllowlist(event, command string) {
+	if err := m.recordAllowlist(normalizeEvent(event), command); err != nil {
+		slog.Warn("shell hook approval could not be saved", "error", err)
+	}
+}
+
+func (m *ShellHookManager) recordAllowlist(event, command string) error {
 	m.allowlistMu.Lock()
 	defer m.allowlistMu.Unlock()
 	if m.allowlist[event] == nil {
 		m.allowlist[event] = make(map[string]bool)
 	}
+	previous := m.allowlist[event][command]
 	m.allowlist[event][command] = true
-	m.saveAllowlist()
+	if err := m.saveAllowlist(); err != nil {
+		if previous {
+			m.allowlist[event][command] = true
+		} else {
+			delete(m.allowlist[event], command)
+		}
+		return err
+	}
+	return nil
 }
 
-func (m *ShellHookManager) Register(spec *ShellHookSpec) error {
+func (m *ShellHookManager) prepareHook(spec *ShellHookSpec) error {
 	spec.Event = normalizeEvent(spec.Event)
 	if spec.Timeout <= 0 {
 		spec.Timeout = defaultHookTimeout
@@ -493,8 +500,33 @@ func (m *ShellHookManager) Register(spec *ShellHookSpec) error {
 	if spec.Matcher != "" {
 		spec.compiledMatcher = compileMatcher(spec.Matcher)
 	}
+	if err := m.bindHookContent(spec); err != nil {
+		return err
+	}
+	if err := m.verifyHookBinding(spec); err != nil {
+		return err
+	}
+	if spec.contentKey != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), hookExecutionTimeout(spec))
+		defer cancel()
+		if m.autoAccept {
+			return m.approveHookContent(ctx, spec)
+		}
+		return m.verifyHookContent(ctx, spec)
+	}
+	if !m.autoAccept && !m.IsAllowlisted(spec.Event, spec.Command) {
+		return fmt.Errorf("shell hook for %s (%s) not allowlisted", spec.Event, spec.Command)
+	}
+	return nil
+}
 
-	key := fmt.Sprintf("%s:%s:%s", spec.Event, spec.Matcher, spec.Command)
+func (m *ShellHookManager) Register(spec *ShellHookSpec) error {
+	owned := *spec
+	owned.ContentPaths = slices.Clone(spec.ContentPaths)
+	if err := m.prepareHook(&owned); err != nil {
+		return err
+	}
+	key := shellHookKey(&owned)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -502,11 +534,7 @@ func (m *ShellHookManager) Register(spec *ShellHookSpec) error {
 		return nil
 	}
 
-	if !m.autoAccept && !m.IsAllowlisted(spec.Event, spec.Command) {
-		return fmt.Errorf("shell hook for %s (%s) not allowlisted", spec.Event, spec.Command)
-	}
-
-	m.hooks[spec.Event] = append(m.hooks[spec.Event], spec)
+	m.hooks[owned.Event] = append(m.hooks[owned.Event], &owned)
 	m.registered[key] = true
 	return nil
 }
@@ -514,33 +542,15 @@ func (m *ShellHookManager) Register(spec *ShellHookSpec) error {
 func (m *ShellHookManager) RegisterFromConfig(hooks []map[string]any) []*ShellHookSpec {
 	var registered []*ShellHookSpec
 	for _, entry := range hooks {
-		spec := &ShellHookSpec{
-			Timeout: defaultHookTimeout,
+		spec, err := shellHookSpecFromConfig(entry)
+		if err == nil {
+			err = m.Register(spec)
 		}
-
-		if event, ok := entry["event"].(string); ok {
-			spec.Event = normalizeEvent(event)
-		} else {
+		if err != nil {
+			slog.Warn("shell hook registration rejected", "error", err)
 			continue
 		}
-		if cmd, ok := entry["command"].(string); ok {
-			spec.Command = cmd
-		} else {
-			continue
-		}
-		if matcher, ok := entry["matcher"].(string); ok {
-			spec.Matcher = strings.TrimSpace(matcher)
-		}
-		if timeout, ok := entry["timeout"].(float64); ok {
-			spec.Timeout = time.Duration(timeout) * time.Second
-		}
-		if async, ok := entry["async"].(bool); ok {
-			spec.Async = async
-		}
-
-		if err := m.Register(spec); err == nil {
-			registered = append(registered, spec)
-		}
+		registered = append(registered, spec)
 	}
 	return registered
 }
@@ -550,6 +560,7 @@ func (m *ShellHookManager) RegisterFromConfig(hooks []map[string]any) []*ShellHo
 // allowlisted commands from this workspace are ignored until re-approved
 // (or COVO_ACCEPT_HOOKS is set).
 func (m *ShellHookManager) LoadProjectHooksFile(workDir string) int {
+	m.setWorkDir(workDir)
 	path := filepath.Join(workDir, ".covo-agent-hooks.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -562,7 +573,6 @@ func (m *ShellHookManager) LoadProjectHooksFile(workDir string) int {
 		return 0
 	}
 	digest := HookFileDigest(data)
-	m.workDir = workDir
 	if m.trust != nil {
 		if prev, ok := m.trust.Granted(workDir); ok && prev != digest && !m.autoAccept {
 			m.forgetProjectAllowlist(cfg.Hooks)
@@ -570,7 +580,9 @@ func (m *ShellHookManager) LoadProjectHooksFile(workDir string) int {
 	}
 	registered := m.RegisterFromConfig(cfg.Hooks)
 	if len(registered) > 0 && m.trust != nil {
-		_ = m.trust.Grant(workDir, digest)
+		if err := m.trust.Grant(workDir, digest); err != nil {
+			slog.Warn("project hook trust could not be saved", "error", err)
+		}
 	}
 	return len(registered)
 }
@@ -624,6 +636,7 @@ func claudeHooksPaths(workDir, homeDir string) []string {
 // "hooks" map format are both supported. Set COVO_CLAUDE_HOOKS_DISABLED=true
 // to skip loading entirely. Returns the number of hooks registered.
 func (m *ShellHookManager) LoadClaudeHooks(workDir, homeDir string) int {
+	m.setWorkDir(workDir)
 	if envBool("COVO_CLAUDE_HOOKS_DISABLED", false) {
 		return 0
 	}
@@ -682,11 +695,12 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 		var groups []struct {
 			Matcher string `json:"Matcher"`
 			Hooks   []struct {
-				Type           string  `json:"Type"`
-				Command        string  `json:"Command"`
-				Matcher        string  `json:"Matcher"`
-				TimeoutSeconds float64 `json:"TimeoutSeconds"`
-				Async          bool    `json:"Async"`
+				Type           string          `json:"Type"`
+				Command        string          `json:"Command"`
+				Matcher        string          `json:"Matcher"`
+				TimeoutSeconds float64         `json:"TimeoutSeconds"`
+				Async          bool            `json:"Async"`
+				ContentPaths   json.RawMessage `json:"content_paths"`
 			} `json:"Hooks"`
 		}
 		if err := json.Unmarshal(groupRaw, &groups); err != nil {
@@ -702,13 +716,13 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 				if h.Matcher != "" {
 					matcher = h.Matcher
 				}
-				specs = append(specs, map[string]any{
+				specs = append(specs, hookConfigWithContent(map[string]any{
 					"event":   h.Type,
 					"command": h.Command,
 					"matcher": matcher,
 					"timeout": h.TimeoutSeconds,
 					"async":   h.Async,
-				})
+				}, h.ContentPaths))
 			}
 		}
 		return specs, nil
@@ -733,17 +747,19 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 		// json tag matching is case-insensitive, so capitalized legacy keys
 		// and lowercase settings.json keys both bind.
 		var hooks map[string][]struct {
-			Matcher        string  `json:"Matcher"`
-			Command        string  `json:"Command"`
-			TimeoutSeconds float64 `json:"TimeoutSeconds"`
-			Timeout        float64 `json:"Timeout"`
-			Async          bool    `json:"Async"`
+			Matcher        string          `json:"Matcher"`
+			Command        string          `json:"Command"`
+			TimeoutSeconds float64         `json:"TimeoutSeconds"`
+			Timeout        float64         `json:"Timeout"`
+			Async          bool            `json:"Async"`
+			ContentPaths   json.RawMessage `json:"content_paths"`
 			Handlers       []struct {
-				Type       string  `json:"Type"`
-				Command    string  `json:"Command"`
-				Timeout    float64 `json:"Timeout"`
-				TimeoutSec float64 `json:"TimeoutSec"`
-				Async      bool    `json:"Async"`
+				Type         string          `json:"Type"`
+				Command      string          `json:"Command"`
+				Timeout      float64         `json:"Timeout"`
+				TimeoutSec   float64         `json:"TimeoutSec"`
+				Async        bool            `json:"Async"`
+				ContentPaths json.RawMessage `json:"content_paths"`
 			} `json:"Hooks"`
 		}
 		if err := json.Unmarshal(hooksRaw, &hooks); err != nil {
@@ -765,13 +781,13 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 						if handler.TimeoutSec > 0 {
 							timeout = handler.TimeoutSec
 						}
-						specs = append(specs, map[string]any{
+						specs = append(specs, hookConfigWithContent(map[string]any{
 							"event":   event,
 							"command": handler.Command,
 							"matcher": matcher,
 							"timeout": timeout,
 							"async":   handler.Async,
-						})
+						}, handler.ContentPaths))
 					}
 					continue
 				}
@@ -782,13 +798,13 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 				if h.Timeout > 0 {
 					timeout = h.Timeout
 				}
-				specs = append(specs, map[string]any{
+				specs = append(specs, hookConfigWithContent(map[string]any{
 					"event":   event,
 					"command": h.Command,
 					"matcher": matcher,
 					"timeout": timeout,
 					"async":   h.Async,
-				})
+				}, h.ContentPaths))
 			}
 		}
 		return specs, nil
@@ -825,11 +841,12 @@ func parseCodexHooks(data []byte) ([]map[string]any, error) {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
 			Hooks   []struct {
-				Type       string  `json:"type"`
-				Command    string  `json:"command"`
-				Timeout    float64 `json:"timeout"`
-				TimeoutSec float64 `json:"timeoutSec"`
-				Async      bool    `json:"async"`
+				Type         string          `json:"type"`
+				Command      string          `json:"command"`
+				Timeout      float64         `json:"timeout"`
+				TimeoutSec   float64         `json:"timeoutSec"`
+				Async        bool            `json:"async"`
+				ContentPaths json.RawMessage `json:"content_paths"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
@@ -859,13 +876,13 @@ func parseCodexHooks(data []byte) ([]map[string]any, error) {
 				if h.TimeoutSec > 0 {
 					timeout = h.TimeoutSec
 				}
-				specs = append(specs, map[string]any{
+				specs = append(specs, hookConfigWithContent(map[string]any{
 					"event":   event,
 					"command": h.Command,
 					"matcher": matcher,
 					"timeout": timeout,
 					"async":   h.Async,
-				})
+				}, h.ContentPaths))
 			}
 		}
 	}
@@ -917,6 +934,7 @@ func codexHooksPaths(workDir, homeDir string) []string {
 // land in the same buckets. Set COVO_CODEX_HOOKS_DISABLED=true to skip loading
 // entirely. Returns the number of hooks registered.
 func (m *ShellHookManager) LoadCodexHooks(workDir, homeDir string) int {
+	m.setWorkDir(workDir)
 	if envBool("COVO_CODEX_HOOKS_DISABLED", false) {
 		return 0
 	}
@@ -971,7 +989,7 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 		}
 
 		// Circuit breaker: skip hooks that have tripped.
-		cbKey := fmt.Sprintf("%s:%s:%s", spec.Event, spec.Matcher, spec.Command)
+		cbKey := shellHookKey(spec)
 		cb := m.getBreaker(cbKey)
 		if !cb.allowExecution() {
 			// Breaker is open — skip this hook (fail open, don't block).
@@ -982,15 +1000,15 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 		// (their decision is intentionally ignored). Used for notification
 		// and audit-style hooks.
 		if spec.Async {
-			spec, payload := spec, payload
+			spec, payload := spec, *payload
 			safego.SafeGo(func() {
-				m.executeHook(spec, payload, cb)
+				m.executeHook(spec, &payload, cb)
 			}, nil)
 			continue
 		}
 
 		result := m.executeHook(spec, payload, cb)
-		if result != nil && result.Executed {
+		if result != nil && (result.Executed || result.Blocked) {
 			return result
 		}
 	}
@@ -999,9 +1017,35 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 }
 
 // executeHook runs a single hook command with circuit-breaker-wrapped timeout.
-// On failure (execution error or timeout), the breaker is recorded and the
-// hook fails open (returns nil — does not block the operation).
+// Execution errors retain the existing fail-open breaker policy. Content
+// validation failures reject launch without incrementing breaker failures.
 func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, cb *circuitBreaker) *HookResult {
+	ownedPayload := *payload
+	payload = &ownedPayload
+	timeout := hookExecutionTimeout(spec)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := m.verifyHookBinding(spec); err != nil {
+		return hookContentFailure(spec, err)
+	}
+	if spec.contentKey != "" {
+		if payload.Cwd != "" {
+			root, err := filepath.Abs(payload.Cwd)
+			if err == nil {
+				root, err = filepath.EvalSymlinks(root)
+			}
+			if err != nil {
+				return hookContentFailure(spec, err)
+			}
+			if root != spec.contentRoot {
+				return hookContentFailure(spec, fmt.Errorf("hook workspace differs from the approved workspace"))
+			}
+		}
+		payload.Cwd = spec.contentRoot
+		if err := m.verifyHookContent(ctx, spec); err != nil {
+			return hookContentFailure(spec, err)
+		}
+	}
 	if payload.Cwd == "" {
 		payload.Cwd, _ = os.Getwd()
 	}
@@ -1014,11 +1058,10 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 
 	// The configured hook timeout governs execution (clamped in Register);
 	// the circuit breaker only counts failures, including timeouts.
-	timeout := hookExecutionTimeout(spec)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
 	cmd := exec.CommandContext(ctx, "sh", "-c", spec.Command)
+	if spec.contentKey != "" {
+		cmd.Dir = spec.contentRoot
+	}
 	cmd.Stdin = bytes.NewReader(stdinData)
 	cmd.Env = os.Environ()
 

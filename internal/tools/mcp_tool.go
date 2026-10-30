@@ -9,15 +9,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/evolution"
+	"github.com/covoyage/covo-agent/internal/rollout"
 	"github.com/covoyage/covo-agent/internal/sandbox/ossandbox"
+	"github.com/covoyage/covo-agent/internal/security"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -79,33 +83,29 @@ func (s *MCPStore) AutoConnect(ctx context.Context, name, command string, args [
 		return 0, fmt.Errorf("stdio connect: %w", err)
 	}
 
-	tools, err := client.ListTools(connectCtx)
-	if err != nil {
-		client.Close()
-		return 0, fmt.Errorf("list tools: %w", err)
-	}
-
-	s.mu.Lock()
-	fingerprint, err := mcpDefinitionFingerprint(tools)
-	if err != nil {
-		s.mu.Unlock()
-		client.Close()
-		return 0, err
-	}
-	s.servers[name] = &mcpServer{
+	server := &mcpServer{
 		config: mcpServerConfig{
 			Name:    name,
 			Command: command,
+			Timeout: timeoutSec,
 		},
-		client:           client,
-		closeConn:        client.Close,
-		tools:            tools,
-		auditFingerprint: fingerprint,
-		connected:        true,
+		client: client, closeConn: client.Close, connected: true,
 	}
+	if err := server.refreshCatalog(connectCtx, true); err != nil {
+		client.Close()
+		return 0, fmt.Errorf("list tools: %w", err)
+	}
+	s.mu.Lock()
+	previous := s.servers[name]
+	s.servers[name] = server
 	s.mu.Unlock()
+	if previous != nil {
+		previous.closeConn()
+	}
 
-	return len(tools), nil
+	server.toolsMu.RLock()
+	defer server.toolsMu.RUnlock()
+	return len(server.tools), nil
 }
 
 type mcpServer struct {
@@ -118,6 +118,11 @@ type mcpServer struct {
 	connected        bool
 	discoveryID      string
 	discoveryCache   []toolSearchDefinition
+	listedRevision   uint64
+	catalogRevision  uint64
+	refreshDone      chan struct{}
+	retryAfter       time.Time
+	refreshErr       error
 }
 
 func (s *MCPStore) discoveryNames() []string {
@@ -184,7 +189,7 @@ func (s *MCPStore) discoverySnapshot() ([]toolSearchDefinition, error) {
 			definitions = append(definitions, toolSearchDefinition{
 				ToolDefinition: agentcore.ToolDefinition{Name: MCPToolName(name, tool.Name), Description: tool.Description, Parameters: tool.InputSchema},
 				RetrievalTerms: []string{name, tool.Name},
-				Source:         &toolSearchSource{Server: name, Tool: tool.Name, Connection: server.discoveryID},
+				Source:         &toolSearchSource{Server: name, Tool: tool.Name, Connection: server.discoveryID, Revision: server.catalogRevision},
 			})
 		}
 		encoded, err := json.Marshal(definitions)
@@ -247,26 +252,30 @@ type mcpClient interface {
 }
 
 type stdioClient struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	scanner *bufio.Scanner
-	mu      sync.Mutex
-	writeMu sync.Mutex
-	pending map[int64]chan<- rpcResponse
-	nextID  int64
-	closeMu sync.Mutex
-	closed  bool
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	scanner          *bufio.Scanner
+	mu               sync.Mutex
+	writeMu          sync.Mutex
+	pending          map[int64]chan<- rpcResponse
+	nextID           int64
+	closeMu          sync.Mutex
+	closed           bool
+	toolListRevision atomic.Uint64
 }
 
 type httpClient struct {
-	endpoint  string
-	httpCli   *http.Client
-	sessionID string
-	mu        sync.Mutex
-	nextID    int64
-	closeMu   sync.Mutex
-	closed    bool
-	headers   map[string]string
+	endpoint         string
+	httpCli          *http.Client
+	sessionID        string
+	mu               sync.Mutex
+	nextID           int64
+	closeMu          sync.Mutex
+	closed           bool
+	headers          map[string]string
+	toolListRevision atomic.Uint64
+	streamCancel     context.CancelFunc
+	protocolVersion  string
 }
 
 type rpcRequest struct {
@@ -281,11 +290,28 @@ type rpcResponse struct {
 	ID      *int64           `json:"id,omitempty"`
 	Result  *json.RawMessage `json:"result,omitempty"`
 	Error   *rpcError        `json:"error,omitempty"`
+	Method  string           `json:"method,omitempty"`
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code     int    `json:"code"`
+	Message  string `json:"message"`
+	evidence rollout.EvidencePayload
+}
+
+func (e *rpcError) Error() string { return fmt.Sprintf("MCP error %d: %s", e.Code, e.Message) }
+
+func (e *rpcError) UnmarshalJSON(data []byte) error {
+	var fields struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	e.Code, e.Message = fields.Code, fields.Message
+	e.evidence = rollout.CaptureEvidencePayload(data)
+	return nil
 }
 
 var safeEnvPrefixes = []string{
@@ -383,23 +409,14 @@ func (c *stdioClient) initialize(ctx context.Context) error {
 		return fmt.Errorf("parse initialize result: %w", err)
 	}
 
-	c.sendNotification("notifications/initialized", nil)
-	return nil
+	return c.sendNotification("notifications/initialized", nil)
 }
 
 func (c *stdioClient) ListTools(ctx context.Context) ([]mcpToolDef, error) {
-	raw, err := c.call(ctx, "tools/list", nil)
-	if err != nil {
-		return nil, err
-	}
-	var listResult struct {
-		Tools []mcpToolDef `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &listResult); err != nil {
-		return nil, fmt.Errorf("parse tools/list: %w", err)
-	}
-	return listResult.Tools, nil
+	return listMCPTools(ctx, c.call)
 }
+
+func (c *stdioClient) ToolListRevision() uint64 { return c.toolListRevision.Load() }
 
 func (c *stdioClient) CallTool(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
 	return c.call(ctx, "tools/call", map[string]any{
@@ -452,7 +469,7 @@ func (c *stdioClient) call(ctx context.Context, method string, params any) (json
 			return nil, fmt.Errorf("client closed while waiting for response")
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("MCP error %d: %s", resp.Error.Code, resp.Error.Message)
+			return nil, resp.Error
 		}
 		if resp.Result == nil {
 			return json.RawMessage("null"), nil
@@ -532,6 +549,9 @@ func (c *stdioClient) readLoop() {
 		}
 
 		if resp.ID == nil {
+			if resp.Method == "notifications/tools/list_changed" {
+				c.toolListRevision.Add(1)
+			}
 			continue
 		}
 
@@ -580,6 +600,7 @@ func newHTTPClient(ctx context.Context, endpoint string, headers map[string]stri
 		headers:  headers,
 	}
 	if err := c.initialize(ctx); err != nil {
+		c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -600,26 +621,32 @@ func (c *httpClient) initialize(ctx context.Context) error {
 	}
 	var initResult struct {
 		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Tools struct {
+				ListChanged bool `json:"listChanged"`
+			} `json:"tools"`
+		} `json:"capabilities"`
 	}
 	if err := json.Unmarshal(result, &initResult); err != nil {
 		return fmt.Errorf("parse initialize result: %w", err)
+	}
+	c.mu.Lock()
+	c.protocolVersion = initResult.ProtocolVersion
+	c.mu.Unlock()
+	if err := c.sendHTTPNotification(ctx, "notifications/initialized", nil); err != nil {
+		return fmt.Errorf("notify initialized: %w", err)
+	}
+	if initResult.Capabilities.Tools.ListChanged {
+		return c.startNotifications(ctx)
 	}
 	return nil
 }
 
 func (c *httpClient) ListTools(ctx context.Context) ([]mcpToolDef, error) {
-	raw, err := c.call(ctx, "tools/list", nil)
-	if err != nil {
-		return nil, err
-	}
-	var listResult struct {
-		Tools []mcpToolDef `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &listResult); err != nil {
-		return nil, fmt.Errorf("parse tools/list: %w", err)
-	}
-	return listResult.Tools, nil
+	return listMCPTools(ctx, c.call)
 }
+
+func (c *httpClient) ToolListRevision() uint64 { return c.toolListRevision.Load() }
 
 func (c *httpClient) CallTool(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
 	return c.call(ctx, "tools/call", map[string]any{
@@ -640,6 +667,7 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	c.nextID++
 	id := c.nextID
 	sessionID := c.sessionID
+	protocolVersion := c.protocolVersion
 	c.mu.Unlock()
 
 	reqBody, err := json.Marshal(rpcRequest{
@@ -657,9 +685,12 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	if sessionID != "" {
 		httpReq.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	if protocolVersion != "" {
+		httpReq.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	for k, v := range c.headers {
 		httpReq.Header.Set(k, v)
@@ -674,19 +705,55 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	}
 	defer resp.Body.Close()
 
+	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+		c.mu.Lock()
+		c.sessionID = sid
+		c.mu.Unlock()
+	}
+	if resp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		var response rpcResponse
+		err := readMCPSSE(resp.Body, func(data []byte) (bool, error) {
+			var message rpcResponse
+			if err := json.Unmarshal(data, &message); err != nil {
+				return false, err
+			}
+			if message.ID == nil {
+				c.observeNotification(message.Method)
+				return false, nil
+			}
+			if *message.ID == id {
+				response = message
+				return true, nil
+			}
+			return false, nil
+		})
+		if err != nil {
+			if method != "initialize" && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) {
+				c.notifyCancellation(id)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("read MCP event stream: %w", err)
+		}
+		if response.ID == nil {
+			return nil, fmt.Errorf("MCP event stream ended without a response")
+		}
+		if response.Error != nil {
+			return nil, response.Error
+		}
+		if response.Result == nil {
+			return json.RawMessage("null"), nil
+		}
+		return *response.Result, nil
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		if (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) && method != "initialize" {
 			c.notifyCancellation(id)
 		}
 		return nil, fmt.Errorf("read response: %w", err)
-	}
-
-	// Capture session ID from response header
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		c.mu.Lock()
-		c.sessionID = sid
-		c.mu.Unlock()
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -698,7 +765,7 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("MCP error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, rpcResp.Error
 	}
 	if rpcResp.Result == nil {
 		return json.RawMessage("null"), nil
@@ -711,34 +778,52 @@ func (c *httpClient) Close() {
 	defer c.closeMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
+	if c.streamCancel != nil {
+		c.streamCancel()
+	}
 	c.mu.Unlock()
 }
 
 func (c *httpClient) notifyCancellation(id int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	data, err := json.Marshal(rpcRequest{JSONRPC: "2.0", Method: "notifications/cancelled", Params: map[string]any{"requestId": id, "reason": "request cancelled"}})
+	if err := c.sendHTTPNotification(ctx, "notifications/cancelled", map[string]any{"requestId": id, "reason": "request cancelled"}); err != nil {
+		slog.Warn("MCP cancellation notification failed", "error", security.ErrorSummary(err))
+	}
+}
+
+func (c *httpClient) sendHTTPNotification(ctx context.Context, method string, params any) error {
+	data, err := json.Marshal(rpcRequest{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
-		return
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(data))
 	if err != nil {
-		return
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.mu.Lock()
 	sessionID := c.sessionID
+	protocolVersion := c.protocolVersion
 	c.mu.Unlock()
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	if protocolVersion != "" {
+		req.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	for name, value := range c.headers {
 		req.Header.Set(name, value)
 	}
 	resp, err := c.httpCli.Do(req)
-	if err == nil {
-		resp.Body.Close()
+	if err != nil {
+		return err
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("MCP notification %s: HTTP %d", method, resp.StatusCode)
+	}
+	return nil
 }
 
 func buildMCPTool(store *MCPStore) *agentcore.Tool {
@@ -867,6 +952,9 @@ func buildMCPTool(store *MCPStore) *agentcore.Tool {
 			case "disconnect":
 				return handleDisconnect(store, params)
 			case "list":
+				if err := store.refreshCatalogs(ctx); err != nil {
+					return nil, err
+				}
 				return handleList(store)
 			case "call":
 				return handleCall(ctx, store, params)
@@ -939,24 +1027,7 @@ func handleConnect(ctx context.Context, store *MCPStore, params struct {
 		return nil, fmt.Errorf("unknown transport %q (supported: stdio, http)", transport)
 	}
 
-	tools, err := client.ListTools(ctx)
-	if err != nil {
-		client.Close()
-		return nil, fmt.Errorf("list tools from %q: %w", params.Name, err)
-	}
-
-	closeConn := client.Close
-	fingerprint, err := mcpDefinitionFingerprint(tools)
-	if err != nil {
-		client.Close()
-		return nil, err
-	}
-
-	store.mu.Lock()
-	if existing, ok := store.servers[params.Name]; ok {
-		existing.closeConn()
-	}
-	store.servers[params.Name] = &mcpServer{
+	server := &mcpServer{
 		config: mcpServerConfig{
 			Name:    params.Name,
 			Command: params.Command,
@@ -964,16 +1035,26 @@ func handleConnect(ctx context.Context, store *MCPStore, params struct {
 			Env:     nil,
 			Timeout: timeout,
 		},
-		closeConn:        closeConn,
-		client:           client,
-		tools:            tools,
-		auditFingerprint: fingerprint,
-		connected:        true,
+		closeConn: client.Close, client: client, connected: true,
 	}
+	listCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	if err := server.refreshCatalog(listCtx, true); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("list tools from %q: %w", params.Name, err)
+	}
+	store.mu.Lock()
+	previous := store.servers[params.Name]
+	store.servers[params.Name] = server
 	store.mu.Unlock()
+	if previous != nil {
+		previous.closeConn()
+	}
 
+	server.toolsMu.RLock()
+	defer server.toolsMu.RUnlock()
 	var toolNames []string
-	for _, t := range tools {
+	for _, t := range server.tools {
 		toolNames = append(toolNames, t.Name)
 	}
 
@@ -981,7 +1062,7 @@ func handleConnect(ctx context.Context, store *MCPStore, params struct {
 		"status":     "connected",
 		"server":     params.Name,
 		"transport":  transport,
-		"tool_count": len(tools),
+		"tool_count": len(server.tools),
 		"tools":      toolNames,
 	}, nil
 }
@@ -1045,12 +1126,14 @@ func handleList(store *MCPStore) (any, error) {
 		Command   string     `json:"command"`
 		ToolCount int        `json:"tool_count"`
 		Tools     []toolInfo `json:"tools"`
+		Revision  uint64     `json:"revision"`
 	}
 
 	var servers []serverInfo
 	for _, s := range store.servers {
 		s.toolsMu.RLock()
 		tools := s.tools
+		revision := s.catalogRevision
 		s.toolsMu.RUnlock()
 
 		var infos []toolInfo
@@ -1069,6 +1152,7 @@ func handleList(store *MCPStore) (any, error) {
 			Command:   s.config.Command,
 			ToolCount: len(tools),
 			Tools:     infos,
+			Revision:  revision,
 		})
 	}
 
@@ -1109,49 +1193,27 @@ func handleCall(ctx context.Context, store *MCPStore, params struct {
 
 	store.mu.Lock()
 	server, ok := store.servers[params.Server]
-	if guarded {
-		if !ok || guard.source.Server != params.Server || guard.source.Tool != params.Tool || guard.source.Connection != server.discoveryID {
-			store.mu.Unlock()
-			return nil, fmt.Errorf("schema_changed: MCP connection was removed or replaced; discover the tool again")
-		}
-		server.toolsMu.RLock()
-		defer server.toolsMu.RUnlock()
-		matched := false
-		for _, definition := range server.tools {
-			if definition.Name != params.Tool {
-				continue
-			}
-			encoded, err := json.Marshal(definition.InputSchema)
-			if err != nil {
-				store.mu.Unlock()
-				return nil, err
-			}
-			fingerprint, err := toolSchemaFingerprint(MCPToolName(params.Server, params.Tool), encoded, &guard.source)
-			if err != nil || fingerprint != guard.fingerprint {
-				store.mu.Unlock()
-				return nil, fmt.Errorf("schema_changed: MCP parameter contract changed; discover the tool again")
-			}
-			arguments, err := json.Marshal(params.Arguments)
-			if err != nil {
-				store.mu.Unlock()
-				return nil, err
-			}
-			if err := agentcore.ValidateToolArguments(&agentcore.Tool{Parameters: definition.InputSchema}, string(arguments)); err != nil {
-				store.mu.Unlock()
-				return nil, err
-			}
-			matched = true
-			break
-		}
-		if !matched {
-			store.mu.Unlock()
-			return nil, fmt.Errorf("schema_changed: MCP tool was removed; discover available tools again")
-		}
-	}
 	store.mu.Unlock()
 
 	if !ok {
 		return nil, fmt.Errorf("server %q not connected — use connect action first", params.Server)
+	}
+	if err := server.refreshCatalog(ctx, false); err != nil {
+		return nil, err
+	}
+	store.mu.Lock()
+	if store.servers[params.Server] != server {
+		store.mu.Unlock()
+		return nil, fmt.Errorf("schema_changed: MCP connection was removed or replaced; discover the tool again")
+	}
+	var checkedGuard *mcpDiscoveryGuard
+	if guarded {
+		checkedGuard = &guard
+	}
+	admission, admissionErr := server.admitEvidence(ctx, params.Server, params.Tool, params.Arguments, checkedGuard)
+	store.mu.Unlock()
+	if admissionErr != nil {
+		return nil, admissionErr
 	}
 
 	if params.Arguments == nil {
@@ -1159,6 +1221,9 @@ func handleCall(ctx context.Context, store *MCPStore, params struct {
 	}
 
 	timeout := server.config.Timeout
+	if timeout <= 0 {
+		timeout = 120
+	}
 	if params.Timeout > 0 {
 		timeout = params.Timeout
 	}
@@ -1166,7 +1231,19 @@ func handleCall(ctx context.Context, store *MCPStore, params struct {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
+	evidence, err := rollout.BeginMCPEvidence(ctx, admission)
+	if err != nil {
+		return nil, err
+	}
 	result, err := server.client.CallTool(callCtx, params.Tool, params.Arguments)
+	var nativeError *rpcError
+	var rpcEvidence *rollout.EvidencePayload
+	if errors.As(err, &nativeError) && nativeError.evidence.SHA256 != "" {
+		rpcEvidence = &nativeError.evidence
+	}
+	if evidenceErr := evidence.Finish(result, err, rpcEvidence); evidenceErr != nil {
+		return nil, errors.Join(err, evidenceErr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("call tool %q on %q: %w", params.Tool, params.Server, err)
 	}
@@ -1236,33 +1313,27 @@ func handleRefresh(ctx context.Context, store *MCPStore, params struct {
 		return nil, fmt.Errorf("server %q not connected", name)
 	}
 
-	tools, err := server.client.ListTools(ctx)
-	if err != nil {
+	if err := server.refreshCatalog(ctx, true); err != nil {
 		return nil, fmt.Errorf("refresh tools from %q: %w", name, err)
 	}
-
-	server.toolsMu.Lock()
-	if server.auditFingerprint == "" {
-		fingerprint, err := mcpDefinitionFingerprint(server.tools)
-		if err != nil {
-			server.toolsMu.Unlock()
-			return nil, err
-		}
-		server.auditFingerprint = fingerprint
+	store.mu.Lock()
+	if store.servers[name] != server {
+		store.mu.Unlock()
+		return nil, fmt.Errorf("schema_changed: MCP connection was replaced during refresh")
 	}
-	server.tools = tools
-	server.discoveryCache = nil
-	server.toolsMu.Unlock()
-
+	server.toolsMu.RLock()
+	store.mu.Unlock()
+	defer server.toolsMu.RUnlock()
 	var toolNames []string
-	for _, t := range tools {
+	for _, t := range server.tools {
 		toolNames = append(toolNames, t.Name)
 	}
 
 	return map[string]any{
 		"status":     "refreshed",
 		"server":     name,
-		"tool_count": len(tools),
+		"tool_count": len(server.tools),
 		"tools":      toolNames,
+		"revision":   server.catalogRevision,
 	}, nil
 }

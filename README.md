@@ -180,6 +180,34 @@ Useful root flags include:
 
 Use `covo-agent --help` for the complete and current flag list.
 
+Pending steering (for example `/steer` or an interactive subagent completion notification) interrupts `sessions_wait` in either mailbox or targeted mode without cancelling the current run or its children. Steering is checked before waiting and every 200 ms while waiting; the queued message is delivered before the next model request. Passive context and queued follow-ups do not interrupt waits.
+
+Interactive child-completion wakes are generation-scoped. Results are saved to the parent session captured at spawn **before** notifying the UI. Stop invalidates automatic work even during prompt/model preparation; old children can finish and save results but cannot restart or steer a later user task. After stop or a configuration change, an accepted explicit prompt (including an explicitly queued user prompt) re-enables eligible automatic work in a fresh scope. Plan mode suppresses new automatic wakes and newly submitted completion steering; it does not retract context already delivered before the phase change. Switching back to Act alone does not replay the backlog. Agent/session/phase changes, rewind preparation and UI shutdown invalidate stale reservations.
+
+Automatic turns serialize admission with ordinary submissions and revalidate after preparation and immediately before model dispatch. They peek only messages in the admitted wake scope, without draining unrelated/older messages. Acknowledgement follows successful model consumption and verification that the inbox context is in persisted session history. Deliveries rejected/cancelled before consumption, failed model calls and unpersisted contexts remain pending; stopping later does not undo an already persisted delivery. Automatic handling failures pause further automatic retries until explicit input. Persistence failure never becomes an automatic wake. Active-run completion steering retains its durable inbox fallback, so delivery is **at least once**, not exactly once; a later explicit request may see a result that was already steered.
+
+Wake control state is local to the running UI, not restored across process restarts. Saved results remain available, but a new UI does not automatically adopt old scopes. Same-session agent replacement preserves session identity and explicit queued prompts; late children can still save to their original inbox after the old agent closes.
+
+New normal/automatic inbox deliveries and interactive child-completion steering are lower-trust **user-role data**, named `covo_inbox` and `covo_subagent_result`, not system instructions or new human requests. Source fields and body text are JSON-escaped inside a host-owned envelope, even for short or apparently prewrapped input. Fixed system guidance is supplied separately; external text is never interpolated into that guidance. Labels provide provenance, not permission or proof of authenticity. Existing Stop/Plan, scope, approval and schema-review gates remain authoritative, and completed-child claims still need verification.
+
+Automatic receipts require the expected user role, source name, scope/message identity and exact envelope in persisted history. Those names survive session resume, even where generic metadata is not retained. External steering is excluded from human-prompt trajectory entries; genuine human steering and user text quoting the same envelope are unchanged. Existing explicit inbox-drain semantics and at-least-once delivery remain unchanged.
+
+This is a delivery-role boundary, **not** a prompt-injection sandbox or a guarantee about model behavior. It does not rewrite user/project instructions, tool-result roles, compaction summaries or arbitrary trusted-plugin mutations. Old system-role inbox records lack reliable provenance and are **not heuristically migrated**; they retain their prior roles. Start a fresh session if the old high-priority context should not be reused.
+
+MCP tool-list notifications refresh the catalog before subsequent discovery or calls, including within the same agent run. Listings follow pagination and publish only stable snapshots; each successful refresh advances the connection's catalog revision and requires renewed schema review for bridged calls. Failed refreshes retain the previous snapshot but report an error, with a 5-second automatic retry cooldown; use the MCP tool's `refresh` action to retry explicitly. Existing sandbox and approval checks remain in place.
+
+Matching agent catalogs reuse immutable search/schema preparation through a bounded weak-reference index. Connection identity, catalog revision, permissions, output budgets and schema-review state remain independent. Completed agents' schemas are not kept alive by that index; measured scope and reproduction commands are documented in [the tool catalog](docs/tool-catalog.md).
+
+### Bounded tool output
+
+`run_code` captures at most **100 KiB each** of stdout and ordinary diagnostic stderr. Background `process` output retains at most **200,000 bytes per process**, shared by stdout/stderr. Capture keeps a fixed prefix and rolling suffix, continues draining after its limit, and inserts an omission notice without splitting valid UTF-8 code points. These are capture limits, not memory sandboxes for the executed program, host tools, or the number of simultaneous processes.
+
+Results expose `output_bytes`, `retained_bytes`, `omitted_bytes`, `truncated`, `output_complete`, and `output_drain_timed_out`; `run_code` also reports per-stream byte totals. Counts refer to original output bytes, excluding omission notices and display normalization; leading/trailing whitespace may still be trimmed by `run_code`. Process poll/wait previews have smaller display budgets (1,000/2,000 bytes); list previews use 200 bytes. Their omitted counts include display omissions. `process log` paginates a bounded retained view, so offsets and `total_lines` refer to that view (including the omission notice), not the full original output.
+
+Process exit and pipe completion are separate: after the direct child exits, capture waits at most **2 seconds** for inherited pipes, then closes its readers and reports incomplete capture without changing the child's exit code. An exited process can temporarily have `output_complete=false` while draining. `output_complete=true` means capture reached the stream end, not that no bytes were omitted. Draining timeout does not terminate intentionally surviving descendants; manage their lifecycle separately.
+
+Code Mode stderr also carries newline-delimited tool requests. Plain diagnostic lines can exceed the capture budget and are still drained. JSON/IPC frames larger than 100 KiB are rejected explicitly; tool responses are limited to just under 1 MiB to fit the generated SDK scanner. Accepted nested tool calls remain sequential and obey the existing call-count/approval limits. Protocol read/write failures are surfaced, and returned capture metadata is preserved on execution errors. Host callbacks must honor context cancellation: the owned pump stops waiting after cancellation, but cannot forcibly stop a context-unaware Go callback. This is not a streaming serialization limit on arbitrary host-tool result objects.
+
 ## Command Map
 
 | Area | Commands |
@@ -257,8 +285,10 @@ Terminal diffs and code blocks are syntax-highlighted by default: diff-semantic 
 | `.covo-agent.yaml` | Project-level overrides |
 | `~/.covo-agent/sessions/` | Persistent sessions and lifecycle sidecars |
 | `~/.covo-agent/skills/` | Installed and user-created skills |
-| `~/.covo-agent/covo-agent.log` | Live runtime log; rotated daily to `covo-agent-YYYY-MM-DD.log` (kept 7 days by default) |
+| `~/.covo-agent/covo-agent.log` | Async diagnostic log; daily/8 MiB rotation, 64 MiB total managed-file cap, at most 7 days by default |
 | `~/.covo-agent/profiles/` | Isolated profile data |
+
+Session SQLite writes acquire the writer lock before allocating message sequence numbers. Connections use a 5-second busy timeout; writer admission gets at most two additional attempts with 100/200 ms backoff. Transaction bodies and failed commits are never automatically replayed. A commit error reports an unknown write outcome: inspect persisted state before retrying a non-idempotent operation. Foreign-key enforcement is reapplied on every connection, including after reconnects.
 
 ## Safety
 
@@ -272,7 +302,25 @@ covo-agent exec "run the test suite and fix one failure" \
   --deny 'bash:git push*'
 ```
 
-`--yolo` disables dangerous-operation approval prompts. Use it only in an environment where unrestricted tool execution is acceptable.
+`--yolo` bypasses ordinary dangerous-operation prompts, not hard denies or configured fresh-human checkpoints. Use it only in an environment where unrestricted ordinary tool execution is acceptable.
+
+### Fresh one-time human checkpoints
+
+Enable the existing **`exec-policy` experimental feature** (off by default), then add literal command prefixes to the selected `policy.yaml` or `.covo-agent-policy.yaml`:
+
+```yaml
+prompt_user:
+  - "git push"
+  - "npm publish"
+```
+
+The normal policy search order is unchanged: home directory before workspace, first matching policy file rather than merged files. `prompt_user` compares the trimmed submitted command string with a literal prefix, including suffixes containing paths or shell separators. It is **not a glob or shell parser**; empty prefixes, glob syntax and multiline prefixes fail policy loading. Prefixes can conservatively match longer command names. Existing command/tool/path denies win; matching checkpoints win over ordinary allows, YOLO, approval mode `off`, saved/session/category grants, smart review and Hook allowances.
+
+This batch covers agent-managed `bash` and `process(action="spawn")`, including nested `InvokeTool` calls. It does not interpret shell aliases, wrapper commands, process stdin, arbitrary code inside other tools, remote commands or manually entered terminal/shell escapes. Configure the relevant submitted prefixes; this is **application policy, not an OS sandbox or a tamper-resistant administrator policy**. Protect policy files and feature configuration separately.
+
+The native TUI shows the escaped, secret-redacted command and original-argument SHA-256, with a unique request ID. Its dedicated picker offers only **accept this call once / decline / cancel**, defaults to decline, and never saves a grant. Text `yes`, ordinary approval callbacks and model questions/answers cannot satisfy it. Responses are bound to the exact pending request and argument bytes; cancellation, session/phase round trips, core/agent replacement and stale callbacks invalidate confirmation.
+
+Headless, ACP, gateway ordinary-approval bridges and spawned children do not receive this human capability in this batch: matching commands fail closed even with their usual auto-approval settings. Children do not inherit the parent's TUI requester. Embedding hosts have a separate `SetHumanCheckpointRequester` API; only bind it to a genuinely human, request-bound frontend. No checkpoint rules are enabled automatically.
 
 ## Observability
 
@@ -286,6 +334,24 @@ export COVO_OTEL_HEADERS="Authorization: Basic $(echo -n 'pk-lf-your-public-key:
 
 Everything a session does exports as an OTel trace: the session root span carries `session.id` / `langfuse.session.id`, and every LLM call (agent turns, context compression, title generation, reviews, guardrails, auxiliary providers) becomes a model span with GenAI semantic-convention attributes (`gen_ai.request.*`, `gen_ai.prompt`, `gen_ai.completion`, `gen_ai.usage.*`, `gen_ai.response.*`) so backends can compute token usage and cost. Headless, one-shot, review, background-task, and cron invocations are traced and flushed the same way.
 
+### Read-only request observations and wall time
+
+In-process integrations can register a `lifecycle.Observer` with `lifecycle.Global().RegisterObserver` and remove it with `UnregisterObserver`. `ModelRequest` receives value-only `pre_model_request` / `post_model_request` events, covering each actual provider-wrapper attempt, including core retries, main-model calls and dedicated auxiliary providers. Correlation includes invocation, logical call, run, session, agent, turn, and available component/subagent IDs. Main-model retries share a call ID and increment their attempt number; independent auxiliary calls have separate call IDs. Provider-internal HTTP retries are not separately visible.
+
+Events include model/provider/kind, streaming mode, completion/failure/cancellation, redacted error summaries, elapsed attempt duration and available usage (including partial streamed usage). They expose no request/response/context pointers and do not copy prompt or tool bodies. Error summaries use the existing diagnostic redactor, not a guarantee that arbitrary provider error text contains no sensitive information. Observer mutations and panics cannot change the operation's inputs, outcome, permissions or model context; panics are logged. Callbacks run synchronously, including post-request observation before subsequent tool dispatch, may run concurrently, and should be fast. They are Go diagnostics callbacks, not new executable Shell Hook events.
+
+`Observer.Timing`, DEBUG logs and `CovoAgent.WallTiming()` expose exclusive **wall-time occupancy**, not a causal critical path. Summaries are emitted for each turn and whole core run. The whole-run scope starts at `BeforeAgentRun` and includes compaction between turns; turn scopes start at `BeforeTurn`. They do not measure CLI preparation or queue wait before core execution. Overlaps count only once, using this priority:
+
+1. `approval`: time inside the permission-checker callback, including automatic checks; not proof that a human was waiting.
+2. `auxiliary`: auxiliary model calls, such as compression, title generation or review.
+3. `model`: main provider attempts.
+4. `tools`: the complete tool-batch stage, including its pre/post hooks, excluding higher-priority overlaps.
+5. `overhead`: remaining gaps, including uninstrumented work and retry backoff.
+
+These categories sum exactly to the scope's measured duration. Parallel tool durations are not summed; late auxiliary completions cannot extend a closed scope or contaminate the next run. This does **not** identify dependency-critical branches across subagents, distinguish CPU from network time, or measure pure provider network latency (stream backpressure can contribute). State is constant-size per active scope and retains only the latest completed run/turn summaries; integrations retaining event histories must impose their own limits.
+
+With metrics enabled, `covo_agent.wall_time` reports seconds with only `scope`, `category`, and `status` labels. Filter by one scope when aggregating: adding run and turn measurements together double-counts covered time. Existing GenAI usage/latency metrics remain unchanged.
+
 ### Environment variables
 
 | Variable | Purpose |
@@ -293,7 +359,7 @@ Everything a session does exports as an OTel trace: the session root span carrie
 | `COVO_OTEL_ENDPOINT` | OTLP HTTP endpoint for traces (`/v1/traces` is appended automatically). Also implies `COVO_OTEL_ENABLED=true`. |
 | `COVO_OTEL_HEADERS` | Extra HTTP headers, e.g. `Authorization: Basic ...`. Multiple headers separated by `,` or `;`; each key/value split by `:` or `=`, e.g. `Authorization: Basic ..., X-Tenant: acme`. |
 | `COVO_OTEL_SERVICE_NAME` | `service.name` resource attribute (default `covo-agent`). |
-| `COVO_OTEL_METRICS_ENABLED` | Opt-in OTLP metrics (`true`/`1`). Emits GenAI usage/duration counters, per-call USD cost, error counters (model calls, tool executions, agent runs), and process gauges. |
+| `COVO_OTEL_METRICS_ENABLED` | Opt-in OTLP metrics (`true`/`1`). Emits GenAI usage/duration counters, per-call USD cost, error counters, exclusive wall-time categories, and process gauges. |
 | `COVO_OTEL_METRICS_ENDPOINT` | Metrics endpoint; defaults to `COVO_OTEL_ENDPOINT`. Langfuse only ingests traces, so target a collector for metrics. |
 | `COVO_OTEL_EXPORT_INTERVAL` | Periodic export interval (default `30s`). |
 | `COVO_OTEL_ENABLED` | Legacy opt-in flag; setting `COVO_OTEL_ENDPOINT` alone enables export. |
@@ -317,6 +383,28 @@ covo-agent speaks the [Claude Code hooks protocol](https://docs.anthropic.com/en
 | `COVO_CLAUDE_HOOKS_PATH` | Extra hooks files, colon-separated, loaded after the user/project files. |
 | `COVO_CODEX_HOOKS_DISABLED` | Set `true` to skip loading Codex hooks. |
 | `COVO_CODEX_HOOKS_PATH` | Extra hooks files, colon-separated, loaded after the user/project files. |
+
+### Optional content-bound hooks
+
+Add covo-agent's `content_paths` extension to a command handler to bind its approval to specific script files or managed directories. It is supported in the project, Claude Code, and Codex formats, including hot reload. For example, in `.covo-agent-hooks.json`:
+
+```json
+{
+  "hooks": [{
+    "event": "PreToolUse",
+    "matcher": "read|bash",
+    "command": "sh scripts/hooks/check.sh",
+    "content_paths": ["scripts/hooks"]
+  }]
+}
+```
+
+- Paths are relative to the workspace, not the hooks configuration file; absolute paths are also accepted. Content-bound commands run with the approved workspace as their working directory. Declare the script and all dependencies you want covered; arbitrary shell commands are not analyzed for dependencies.
+- Existing command-only allowlist entries do **not** approve declared content. `COVO_ACCEPT_HOOKS=true` explicitly enrolls the current content at registration/reload, or an embedding host can call `ShellHookManager.ApproveHook(spec)` and then register it. Content grants persist in `hook-trust.json` and bind the workspace, event, matcher, command, async/timeout settings and declared paths. Once enrolled, removing `content_paths` cannot fall back to an old command-only grant; intentional opt-out requires `ApproveHook` with an unbound specification.
+- Every launch rechecks SHA-256 content, names and permissions within the hook's timeout budget. Changes, missing files, symlink roots/entries, special files, unreadable content or unavailable trust state prevent launch. A synchronous validation failure blocks the triggering operation and does not trip the fail-open circuit breaker; async failures log a warning without cancelling the parent. Unapproved hooks found during loading/reloading are skipped with a warning.
+- Each check allows at most 64 declared paths, 4,096 total file/directory entries and 64 MiB of file data. Workspace/filesystem roots cannot be declared. All entries, including caches and generated files, are covered: prefer narrow script/dependency paths rather than virtual environments or directories that the hook writes into.
+
+Hooks without `content_paths` retain command-only approval behavior unless that workspace/event/command was previously content-bound. This is an opt-in pre-launch integrity check, not a sandbox or an immutable execution snapshot: it does not cover undeclared interpreters/dependencies or prevent concurrent changes after validation.
 
 ## External agent delegation
 
@@ -352,7 +440,35 @@ Common checks include:
 - Git and browser availability;
 - terminal color, clipboard, multiplexer, and keyboard capabilities.
 
-Interactive warnings are written to `~/.covo-agent/covo-agent.log` so they do not corrupt the alternate-screen TUI. The live file rotates at local midnight to `covo-agent-YYYY-MM-DD.log`; dated files older than 7 days are deleted. Set `logging.retain_days` in `config.yaml` or `COVO_LOG_RETAIN_DAYS` to change the window.
+Interactive warnings are written to `~/.covo-agent/covo-agent.log` so they do not corrupt the alternate-screen TUI. Interactive, ACP and MCP-server logging uses a 256-entry asynchronous queue: each accepted write is at most 64 KiB, so queued payloads occupy at most 16 MiB plus one in-flight write. Full queues and oversized writes return an explicit drop error; cumulative loss markers are written when possible, and shutdown reports loss/write errors to stderr. Shutdown waits at most 2 seconds for diagnostic draining and reports a timeout rather than claiming a successful flush.
+
+The live file rotates at local midnight or 8 MiB. Daily archives use `covo-agent-YYYY-MM-DD.log`; additional same-day segments have a numeric suffix. Cooperating writers share a directory lock and reopen rotated handles. Managed live/archive files are capped at 8 MiB each and 64 MiB total, retaining newest tails when pre-existing files exceed the file limit. Oldest archives are removed to make room; unrelated files are not pruned. Set `logging.retain_days` or `COVO_LOG_RETAIN_DAYS` to change the default 7-day age window; the byte limit still applies.
+
+### Incremental rollout persistence
+
+`COVO_ROLLOUT=true` records full model requests/responses, tool results and subagent edges in an ordered SQLite event journal. Events are committed incrementally instead of retaining completed turns and request snapshots in the live recorder. Full history is reconstructed for `Get`, replay and export, with legacy snapshot records remaining readable. Explicitly loading/exporting a full history still requires memory proportional to that history; individual model contexts/responses are not size-limited by this recorder.
+
+Rollout/audit data does **not** use the lossy diagnostic queue or log retention quota. Persistence failure stops further model requests and retains uncommitted events; up to 64 pending events are buffered, then producers backpressure rather than evicting data. Event retries are sequence-idempotent, including uncertain commit outcomes. A subsequent user run attempts a bounded flush before resuming; embedding hosts can also call `Recorder.Flush`. Pending data is still only in memory until storage recovers, so an error is not a durability guarantee across process exit or power loss.
+
+With rollout recording enabled, storage initialization failure is fatal instead of falling back to unbounded in-memory tracing. Interrupted/cancelled runs attempt independent bounded persistence, and successful stream completion is not delivered until the interaction has been recorded. Standalone `NewRecorder` callers that omit `Store` retain the explicit legacy in-memory mode.
+
+### Generated output versus observed conversation history
+
+Inference `Response` remains the generated output, including failed/partial attempts. It is not proof of acceptance. A separate `history` revision stream observes the SDK state after message insertion and at run/turn/model boundaries. Post-model rewrites, suppressed responses, rejected message writes, tool-output replacements, compaction and session changes therefore do not overwrite the original inference. Revisions replace a positional suffix, retaining previous versions and ordering without matching identical text to guessed inference provenance. Native message IDs, blocks and metadata are retained when present.
+
+`Rollout.ObservedHistory()` reconstructs the latest observed state; missing observations in old traces mean **unknown**, never "all generated output was accepted." Journal recovery, full-snapshot save, export/import and trace reduction preserve these revisions. The trace graph keeps them separate under `histories`, labelled `observed_state_not_disk_verified`: observing SDK state does **not** prove successful session-database persistence, nor capture every transient direct state mutation between observation points. Legacy replay continues to be inference-level replay, not an accepted-history reconstruction.
+
+Logical provider-dispatch requests are detached after model-preparation hooks and before calling the provider wrapper stack, so later request/schema mutations cannot rewrite the recorded prompt. They are not network-wire captures. Trajectory user entries are emitted only after the SDK accepts the final message, including queued/steered input, and remain force-redacted. `UserPromptSubmit`-denied input and rejected message writes do not create prompt entries. Rollouts retain their existing verbatim policy.
+
+### Native MCP evidence
+
+With `COVO_ROLLOUT=true`, MCP calls record separate, correlated admission/finish events in `mcp_evidence`. Admission retains the original SDK caller's ID/name/argument bytes, the nested dispatch identity, effective remote arguments, and the admitted connection/catalog revision and local parameter contract. Bridge review remains bound to that same contract. Generic MCP calls, reviewed `tool_call` calls and Code Mode host delegation use the same path; evidence adds no permission, schema-review or Plan-mode bypass.
+
+Finish events retain the MCP client's unflattened result value, including `structuredContent`, image/resource blocks and `_meta`, plus native RPC error values when available. They do not reconstruct evidence from conversation text, so history removal, compaction, result shortening or a later catalog/connection replacement cannot rewrite it. This is not a full network capture: HTTP headers, outer JSON-RPC envelopes and unknown fields discarded from tool listings are not reproduced. The recorded contract is the local admitted catalog projection. The model-visible output format remains unchanged.
+
+Each payload (caller/dispatch arguments, effective arguments, contract, result or error) has a **1 MiB raw-byte retention limit**. At/below the limit, bytes are base64-encoded in JSON to preserve exact byte content. Above it, only SHA-256, byte count and an explicit omission reason remain; partial JSON is never presented as complete evidence. This bounds retained evidence, not the existing transport's response allocation or total trace size. Evidence follows rollout's **verbatim local-storage policy**, may contain sensitive call data, and is included in explicit trace exports. It does not read/copy connection headers, environment variables or authentication configuration, but sensitive values supplied inside call arguments/results remain possible. No new external sink is added; disabled rollout creates no evidence records.
+
+Admission evidence must persist before invoking the client. A persistence failure after dispatch explicitly reports that the remote operation **may already have completed** and must not be retried automatically; it pauses subsequent model work under the existing rollout failure policy. Recovering pending evidence never reissues the remote operation. A missing finish event means an **unknown outcome**, not proof of non-execution. A returned MCP value (including `isError`) is not a success or safety certification. Journal recovery, full-snapshot save, export/import and trace reduction preserve these independent events.
 
 ## Development
 

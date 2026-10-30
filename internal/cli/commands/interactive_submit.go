@@ -17,6 +17,7 @@ import (
 	"github.com/covoyage/covo-agent/internal/safego"
 	"github.com/covoyage/covo-agent/internal/security"
 	"github.com/covoyage/covo-agent/internal/slashcmd"
+	toolssubagent "github.com/covoyage/covo-agent/internal/tools/subagent"
 )
 
 // handleSubmit is the single entry point for all user input in the TUI:
@@ -87,6 +88,9 @@ func (s *interactiveSession) dispatchInput(ctx context.Context, trimmed string) 
 // touch per-session state; everything else is delegated to the slash command
 // framework. Unhandled slash input falls through to the agent as plain text.
 func (s *interactiveSession) handleSlashCommand(ctx context.Context, trimmed string) bool {
+	if trimmed == "/plan" || strings.HasPrefix(trimmed, "/plan ") || trimmed == "/permissions plan" || trimmed == "/permission plan" {
+		s.invalidateAutomaticWork()
+	}
 	// Handle /yolo inline since it needs per-session state
 	if trimmed == "/yolo" || strings.HasPrefix(trimmed, "/yolo ") {
 		nowYolo := shared.RuntimeState.ToggleSessionYolo()
@@ -248,7 +252,10 @@ func (s *interactiveSession) cancelSideRun() {
 }
 
 func (s *interactiveSession) interruptCurrentRun() bool {
+	s.turnMu.Lock()
+	s.wakeStopped = true
 	cf := s.cancelRun.Swap(nil)
+	s.turnMu.Unlock()
 	if cf == nil || *cf == nil {
 		return false
 	}
@@ -279,12 +286,8 @@ func (s *interactiveSession) steerCurrentRun(text string) bool {
 	return true
 }
 
-// onSubagentComplete wakes the parent conversation when a background subagent
-// finishes: mid-run the result is steered into the current turn; when idle a
-// turn is started directly so the result is never left polling in the inbox.
-// Called from the spawn-completion goroutine — submitPrompt is already
-// invoked off the UI thread for queued prompts after each run, so this
-// follows existing practice.
+// Completion notification arrives only after the durable inbox send attempt.
+// Automatic work is admitted separately from explicit input and busy-mode policy.
 func subagentCompletionMessage(childID, task, output string, err error) (string, string) {
 	status := "completed"
 	body := output
@@ -296,37 +299,100 @@ func subagentCompletionMessage(childID, task, output string, err error) (string,
 		status = "interrupted"
 	}
 	text := fmt.Sprintf(
-		"[subagent %s %s] task: %s\nresult:\n%s\n\nIncorporate this result into your work before concluding. If the parent task still has unfinished work, continue it now instead of waiting for further input.",
+		"[subagent %s %s] task: %s\nresult:\n%s",
 		childID, status, shared.Truncate(security.RedactDiagnostic(task), 200), shared.Truncate(body, 4000))
 	notice := fmt.Sprintf("↩ subagent %s %s", shared.Truncate(childID, 12), status)
 	if err != nil {
 		notice += ": " + shared.Truncate(body, 240)
-		text += "\nThis child did not succeed. Do not report it as completed or bypass role, scope, or approval restrictions; use the error to decide the next permitted action."
+		text += "\nThis child did not succeed."
 	}
 	return text, notice
 }
 
-func (s *interactiveSession) onSubagentComplete(childID, task, output string, err error) {
+func (s *interactiveSession) onSubagentComplete(ctx context.Context, childID, task, output string, err error) {
 	if s.agentRuntime == nil {
 		return
 	}
 	text, notice := subagentCompletionMessage(childID, task, output, err)
-
-	if s.busy.Load() {
-		if ag := s.agentRuntime.Core(); ag != nil {
-			ag.Steer(agentcore.Message{Role: agentcore.RoleUser, Content: text})
-			loadUIBus().PrintSystem(notice + " — steered into current run")
-		}
+	origin, _ := toolssubagent.SpawnOriginFromContext(ctx)
+	if origin.MessageID <= 0 {
+		loadUIBus().PrintSystem(i18n.T("system.subagent_result_unsaved", "notice", notice))
 		return
 	}
-	loadUIBus().PrintSystem(notice + " — waking session")
-	s.submitPrompt(context.Background(), text)
+	contextMessage, contextErr := agent.NewExternalContextMessage(agent.SubagentContextName, text)
+	if contextErr != nil {
+		log.Printf("prepare subagent completion context: %v", contextErr)
+		loadUIBus().PrintSystem(i18n.T("system.subagent_result_saved", "notice", notice))
+		return
+	}
+	s.turnMu.Lock()
+	allowed := s.wakeAllowedLocked(origin)
+	if allowed && s.turnActive != nil && s.turnActive.committed && s.turnActive.ctx.Err() == nil &&
+		origin.Parent.State().Status() == agentcore.StatusRunning {
+		origin.Parent.Steer(contextMessage)
+		s.turnMu.Unlock()
+		loadUIBus().PrintSystem(i18n.T("system.subagent_result_steered", "notice", notice))
+		return
+	}
+	busy := s.busy.Load()
+	s.turnMu.Unlock()
+	loadUIBus().PrintSystem(i18n.T("system.subagent_result_saved", "notice", notice))
+	if allowed && !busy {
+		s.submitAutomaticPrompt(origin)
+	}
 }
 
 // submitPrompt dispatches a plain prompt to the agent, handling busy-mode
 // (interrupt/queue/steer/collect/block) and context preprocessing first.
 func (s *interactiveSession) submitPrompt(ctx context.Context, trimmed string) {
-	if s.busy.Load() {
+	s.submitPromptWithOrigin(ctx, trimmed, nil)
+}
+
+func (s *interactiveSession) submitPromptWithOrigin(ctx context.Context, trimmed string, automaticOrigin *toolssubagent.SpawnOrigin) {
+	s.turnMu.Lock()
+	closed := s.turnClosed
+	s.turnMu.Unlock()
+	if closed {
+		return
+	}
+	if automaticOrigin == nil {
+		ctx = agent.WithoutAutomaticRun(ctx)
+	}
+	if s.agentRuntime == nil {
+		return
+	}
+	ag := s.agentRuntime.Core()
+	if ag == nil {
+		if automaticOrigin != nil {
+			return
+		}
+		newCA, err := s.replaceAgent(s.requestFor(s.mode, s.llm, s.providerType, s.model), false)
+		if err != nil {
+			log.Printf("replace agent: %v", err)
+			return
+		}
+		ag = newCA.Core()
+	}
+	if automaticOrigin == nil {
+		if ca := s.agentRuntime.Current(); ca != nil && ca.SessionManager().CurrentID() == "" {
+			id, err := ca.SessionManager().NewSession(ctx, s.workingDir)
+			if err != nil {
+				log.Printf("create submission session: %v", err)
+				loadUIBus().PrintError(err)
+				return
+			}
+			s.switchPromptQueue(id)
+		}
+	}
+	origin := toolssubagent.SpawnOrigin{}
+	if automaticOrigin != nil {
+		origin = *automaticOrigin
+	}
+	reservation, busy := s.reserveTurn(ctx, automaticOrigin != nil, origin)
+	if reservation == nil && busy {
+		if automaticOrigin != nil {
+			return
+		}
 		switch busyInputMode() {
 		case "interrupt":
 			if !s.enqueuePrompt(trimmed, true) {
@@ -346,16 +412,18 @@ func (s *interactiveSession) submitPrompt(ctx context.Context, trimmed string) {
 		}
 		return
 	}
-
-	ag := s.agentRuntime.Core()
-	if ag == nil {
-		newCA, err := s.replaceAgent(s.requestFor(s.mode, s.llm, s.providerType, s.model), false)
-		if err != nil {
-			log.Printf("replace agent: %v", err)
-			return
-		}
-		ag = newCA.Core()
+	if reservation == nil {
+		return
 	}
+	launched := false
+	defer func() {
+		if !launched {
+			if s.releaseTurn(reservation) {
+				s.continueAfterTurn(ctx)
+			}
+		}
+	}()
+	ag = reservation.origin.Parent
 
 	ctxLen := int64(128000)
 	if s.modelContextLen > 0 {
@@ -381,41 +449,40 @@ func (s *interactiveSession) submitPrompt(ctx context.Context, trimmed string) {
 	trimmed = result.Message
 
 	// Expand [image:name] placeholders to full file paths from pasted images.
-	s.pendingImages.Range(func(key, value any) bool {
-		name, _ := key.(string)
-		path, _ := value.(string)
-		if name != "" && path != "" {
-			trimmed = strings.ReplaceAll(trimmed, "[image:"+name+"]", "[image: "+path+"]")
-		}
-		s.pendingImages.Delete(key)
-		return true
-	})
-
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancelRun.Store(&cancel)
-	s.busy.Store(true)
-	safego.SafeGo(func() {
-		ag.Run(ctx, trimmed)
-		cancel()
-		// Clear the interrupt handle before closing the busy window and
-		// handing over to queued prompts, so the fresh turn below can
-		// install its own cancel without this goroutine nil-ing it later.
-		s.cancelRun.Store(nil)
-
-		// Close the busy window BEFORE handing over to queued prompts. If
-		// submitPrompt ran while busy was still set, the queued message
-		// would hit the busy branch and be re-queued forever instead of
-		// executing.
-		s.busy.Store(false)
-
-		if queued := shared.RuntimeState.TakePendingInput(); queued != "" {
-			if s.app != nil {
-				loadUIBus().PrintSystem(i18n.T("system.processing_queued", "text", shared.Truncate(queued, 60)))
+	if automaticOrigin == nil {
+		s.pendingImages.Range(func(key, value any) bool {
+			name, _ := key.(string)
+			path, _ := value.(string)
+			if name != "" && path != "" {
+				trimmed = strings.ReplaceAll(trimmed, "[image:"+name+"]", "[image: "+path+"]")
 			}
-			// Submit as a fresh turn. WithoutCancel drops this run's
-			// cancellation (user interrupt) while keeping context values, so
-			// a prompt queued before an interrupt still runs afterwards.
-			s.submitPrompt(context.WithoutCancel(ctx), queued)
-		}
+			s.pendingImages.Delete(key)
+			return true
+		})
+	}
+	runCtx, admitErr := s.commitTurn(reservation)
+	if admitErr != nil {
+		reportWakeAdmission(admitErr)
+		return
+	}
+	launched = true
+	safego.SafeGo(func() {
+		var runErr error
+		returned := false
+		defer func() {
+			if historyErr := reservation.ca.CaptureObservedHistory("run_return"); historyErr != nil {
+				log.Printf("record final conversation history: %v", historyErr)
+				runErr = errors.Join(runErr, historyErr)
+			}
+			if finalizeErr := reservation.ca.FinalizeAutomaticInbox(runCtx); finalizeErr != nil {
+				log.Printf("finalize automatic inbox: %v", finalizeErr)
+				runErr = errors.Join(runErr, finalizeErr)
+			}
+			if s.finishTurn(reservation, runErr != nil || !returned) {
+				s.continueAfterTurn(runCtx)
+			}
+		}()
+		_, runErr = ag.Run(runCtx, trimmed)
+		returned = true
 	}, nil)
 }

@@ -115,10 +115,13 @@ func TestRootCommandHelpUsesCobraCommandTree(t *testing.T) {
 		t.Fatalf("execute help: %v", err)
 	}
 	help := output.String()
-	for _, text := range []string{"Available Commands:", "completion", "gateway", "exec", "init", "--print", "--oneshot", "--permission", "--add-dir", "--continue", "--mode", "cyber"} {
+	for _, text := range []string{"Available Commands:", "completion", "gateway", "exec", "init", "--print", "--oneshot", "--permission", "--add-dir", "--continue", "--mode", "cyber", "not hard denies or fresh-human checkpoints"} {
 		if !strings.Contains(help, text) {
 			t.Errorf("help output missing %q", text)
 		}
+	}
+	if strings.Contains(help, "bypass all dangerous command approval") {
+		t.Error("help incorrectly claims YOLO bypasses fresh-human checkpoints")
 	}
 }
 

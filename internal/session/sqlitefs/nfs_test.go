@@ -1,6 +1,7 @@
 package sqlitefs
 
 import (
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,17 +81,18 @@ func TestBuildDSN(t *testing.T) {
 	if !strings.HasPrefix(dsn, "file:") {
 		t.Error("expected file: prefix")
 	}
-	if !strings.Contains(dsn, "_busy_timeout=5000") {
-		t.Error("expected busy_timeout in DSN")
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if !DetectNFS(dir) {
-		if !strings.Contains(dsn, "_journal_mode=WAL") {
-			t.Error("expected WAL mode on local filesystem")
-		}
-	} else {
-		if !strings.Contains(dsn, "_journal_mode=TRUNCATE") {
-			t.Error("expected TRUNCATE mode on NFS")
+	params := parsed.Query()
+	if params.Get("_txlock") != "immediate" {
+		t.Error("expected immediate write transactions")
+	}
+	pragmas := strings.Join(params["_pragma"], ";")
+	for _, pragma := range []string{"busy_timeout(5000)", "foreign_keys(1)", "journal_mode(" + EffectiveJournalMode(dir).DSNParam() + ")"} {
+		if !strings.Contains(pragmas, pragma) {
+			t.Errorf("missing pragma %q in %s", pragma, dsn)
 		}
 	}
 }

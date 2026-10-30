@@ -125,7 +125,7 @@ func newRootCommand() *cobra.Command {
 	flags.StringVar(&opts.permission, "permission", "", "permission mode: plan|ask|auto|yolo (TUI) or smart|full|off (exec)")
 	flags.StringSliceVar(&opts.addDir, "add-dir", nil, "extra workspace directory (repeatable, max 16)")
 	flags.StringVar(&opts.model, "model", "", "model name to use")
-	flags.BoolVar(&opts.yolo, "yolo", false, "bypass all dangerous command approval prompts (use at your own risk)")
+	flags.BoolVar(&opts.yolo, "yolo", false, "bypass ordinary approval prompts, not hard denies or fresh-human checkpoints (use at your own risk)")
 	flags.StringVarP(&opts.print, "print", "p", "", "run a single prompt and print the result (no TUI)")
 	flags.StringVarP(&opts.print, "oneshot", "z", "", "alias for --print")
 	flags.StringVar(&opts.print, "pipe", "", "alias for --print")

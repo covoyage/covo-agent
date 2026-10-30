@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,6 +19,7 @@ type HookTrustStore struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]string // abs workspace -> hex digest
+	loadErr error
 }
 
 func NewHookTrustStore(homeDir string) *HookTrustStore {
@@ -24,21 +28,33 @@ func NewHookTrustStore(homeDir string) *HookTrustStore {
 		entries: make(map[string]string),
 	}
 	s.load()
+	if s.loadErr != nil {
+		slog.Warn("hook trust store unavailable", "error", s.loadErr)
+	}
 	return s
 }
 
 func (s *HookTrustStore) load() {
 	data, err := os.ReadFile(s.path)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			s.loadErr = fmt.Errorf("read hook trust: %w", err)
+		}
 		return
 	}
-	_ = json.Unmarshal(data, &s.entries)
-	if s.entries == nil {
+	if err := json.Unmarshal(data, &s.entries); err != nil || s.entries == nil {
+		if err == nil {
+			err = fmt.Errorf("expected a JSON object")
+		}
+		s.loadErr = fmt.Errorf("parse hook trust: %w", err)
 		s.entries = make(map[string]string)
 	}
 }
 
 func (s *HookTrustStore) saveLocked() error {
+	if s.loadErr != nil {
+		return s.loadErr
+	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
@@ -46,7 +62,22 @@ func (s *HookTrustStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(s.path), ".hook-trust-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if _, err := file.Write(data); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), s.path)
 }
 
 // Digest returns the SHA-256 hex digest of data.
@@ -91,8 +122,48 @@ func (s *HookTrustStore) Grant(workDir, digest string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[abs] = digest
-	return s.saveLocked()
+	return s.grantLocked(abs, digest)
+}
+
+func (s *HookTrustStore) grantLocked(key, digest string) error {
+	previous, existed := s.entries[key]
+	s.entries[key] = digest
+	if err := s.saveLocked(); err != nil {
+		if existed {
+			s.entries[key] = previous
+		} else {
+			delete(s.entries, key)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *HookTrustStore) contentGrant(key string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return "", s.loadErr
+	}
+	return s.entries["content:"+key], nil
+}
+
+func (s *HookTrustStore) grantContent(bindingKey, key, digest string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.entries
+	s.entries = maps.Clone(previous)
+	binding := "unbound"
+	if key != "" {
+		binding = "bound"
+		s.entries["content:"+key] = digest
+	}
+	s.entries["content:"+bindingKey] = binding
+	if err := s.saveLocked(); err != nil {
+		s.entries = previous
+		return err
+	}
+	return nil
 }
 
 // Revoke drops trust for workDir.

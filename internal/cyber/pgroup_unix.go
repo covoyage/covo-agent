@@ -4,16 +4,14 @@ package cyber
 
 import (
 	"os/exec"
-	"syscall"
+
+	"github.com/covoyage/covo-agent/internal/processgroup"
 )
 
 // ConfigureProcessGroup starts the child in its own process group so a
 // timeout can kill the whole tree, not just the direct child.
 func ConfigureProcessGroup(cmd *exec.Cmd) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Setpgid = true
+	processgroup.Configure(cmd)
 }
 
 // KillTree is a cmd.Cancel hook that force-kills the child's whole process
@@ -21,9 +19,6 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 // negative pid targets the tree — scanner-spawned grandchildren included.
 func KillTree(cmd *exec.Cmd) func() error {
 	return func() error {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
+		return processgroup.Kill(cmd)
 	}
 }

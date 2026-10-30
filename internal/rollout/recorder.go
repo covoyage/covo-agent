@@ -3,8 +3,14 @@ package rollout
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,11 +35,17 @@ type Recorder struct {
 	provider string
 	model    string
 
-	// turnMu serializes turn boundaries so concurrent tool calls don't
-	// interleave with turn-level metadata updates.
-	turnMu      sync.Mutex
-	currentTurn int
-	activeTurn  *Turn // current logical turn being built
+	// All turn boundaries and journal publications are serialized by mu.
+	currentTurn     int
+	activeTurn      *Turn // current logical turn being built
+	store           *Store
+	sequence        int
+	pending         []*pendingEvent
+	pendingSpace    chan struct{}
+	recordErr       error
+	historyRevision int
+	historySession  string
+	historyHashes   [][sha256.Size]byte
 }
 
 // RecorderConfig holds configuration for creating a new Recorder.
@@ -45,10 +57,14 @@ type RecorderConfig struct {
 	Logger    *slog.Logger
 	// ParentID links this rollout to the rollout of the agent that spawned it.
 	ParentID string
+	Store    *Store
 }
 
 // NewRecorder creates a new Recorder that wraps the given provider.
 func NewRecorder(cfg RecorderConfig) *Recorder {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	return &Recorder{
 		rollout: &Rollout{
 			ID:        generateID(),
@@ -60,9 +76,11 @@ func NewRecorder(cfg RecorderConfig) *Recorder {
 			StartedAt: time.Now(),
 			Metadata:  make(map[string]string),
 		},
-		logger:   cfg.Logger,
-		provider: cfg.Provider,
-		model:    cfg.Model,
+		logger:       cfg.Logger,
+		provider:     cfg.Provider,
+		model:        cfg.Model,
+		store:        cfg.Store,
+		pendingSpace: make(chan struct{}),
 	}
 }
 
@@ -79,127 +97,132 @@ func (r *Recorder) ID() string {
 	return r.rollout.ID
 }
 
-// Rollout returns a deep copy of the recorded rollout. Safe to call concurrently.
-func (r *Recorder) Rollout() *Rollout {
+// Rollout materializes a complete snapshot on demand. Recording itself does not
+// retain journaled history; callers loading a full snapshot pay its memory cost.
+func (r *Recorder) Rollout() (*Rollout, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.recordErr != nil {
+		return nil, r.recordErr
+	}
+	if r.store != nil && r.sequence > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
+		defer cancel()
+		return r.store.Get(ctx, r.rollout.ID)
+	}
 	return deepCopyRollout(r.rollout)
 }
 
-func deepCopyRollout(src *Rollout) *Rollout {
-	cp := *src
-	if src.Turns != nil {
-		cp.Turns = make([]Turn, len(src.Turns))
-		for i, t := range src.Turns {
-			ct := t
-			if t.Interactions != nil {
-				ct.Interactions = make([]Interaction, len(t.Interactions))
-				for j, in := range t.Interactions {
-					ci := in
-					if in.Request.Messages != nil {
-						ci.Request.Messages = make([]MessageSnapshot, len(in.Request.Messages))
-						copy(ci.Request.Messages, in.Request.Messages)
-					}
-					if in.Request.Tools != nil {
-						ci.Request.Tools = make([]ToolDefSnapshot, len(in.Request.Tools))
-						copy(ci.Request.Tools, in.Request.Tools)
-					}
-					if in.ToolCalls != nil {
-						ci.ToolCalls = make([]ToolCallSnapshot, len(in.ToolCalls))
-						copy(ci.ToolCalls, in.ToolCalls)
-					}
-					ct.Interactions[j] = ci
-				}
-			}
-			if t.ToolCalls != nil {
-				ct.ToolCalls = make([]ToolCallSnapshot, len(t.ToolCalls))
-				copy(ct.ToolCalls, t.ToolCalls)
-			}
-			cp.Turns[i] = ct
-		}
+func deepCopyRollout(src *Rollout) (*Rollout, error) {
+	data, err := json.Marshal(src)
+	if err != nil {
+		return nil, fmt.Errorf("encode rollout snapshot: %w", err)
 	}
-	if src.Metadata != nil {
-		cp.Metadata = make(map[string]string, len(src.Metadata))
-		for k, v := range src.Metadata {
-			cp.Metadata[k] = v
-		}
+	var copy Rollout
+	if err := json.Unmarshal(data, &copy); err != nil {
+		return nil, err
 	}
-	if src.Edges != nil {
-		cp.Edges = make([]InteractionEdge, len(src.Edges))
-		copy(cp.Edges, src.Edges)
-	}
-	return &cp
+	return &copy, nil
 }
 
 // MarkComplete finalizes the rollout's end time.
-func (r *Recorder) MarkComplete() {
+func (r *Recorder) MarkComplete() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rollout.EndedAt = time.Now()
+	if r.store != nil {
+		return r.appendEventLocked(journalEvent{Kind: "complete"})
+	}
+	if r.recordErr != nil {
+		return r.recordErr
+	}
+	return nil
 }
 
 // RecordSubagentEvent records a subagent lifecycle event (spawn, send_message,
 // result, close, timeout) on this rollout, anchored to the current turn. This
 // links the parent trace to a spawned child's session/rollout.
-func (r *Recorder) RecordSubagentEvent(kind, childID, childSession, message string) {
+func (r *Recorder) RecordSubagentEvent(kind, childID, childSession, message string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.rollout.Edges = append(r.rollout.Edges, InteractionEdge{
-		Kind:        kind,
-		ChildID:     childID,
+	edge := InteractionEdge{
+		Kind:         kind,
+		ChildID:      childID,
 		ChildSession: childSession,
-		ParentTurn:  r.currentTurn,
-		Message:     message,
-		Timestamp:   time.Now(),
-	})
+		ParentTurn:   r.currentTurn,
+		Message:      message,
+		Timestamp:    time.Now(),
+	}
+	if r.store != nil {
+		return r.appendEventLocked(journalEvent{Kind: "edge", Edge: &edge})
+	}
+	r.rollout.Edges = append(r.rollout.Edges, edge)
+	return nil
 }
 
 // BeginTurn signals the start of a new logical turn and returns its number.
 func (r *Recorder) BeginTurn() int {
-	r.turnMu.Lock()
-	defer r.turnMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
+	if r.recordErr != nil {
+		return r.currentTurn
+	}
 	r.currentTurn++
 	turn := &Turn{
 		Number:    r.currentTurn,
 		StartedAt: time.Now(),
 	}
-	r.rollout.Turns = append(r.rollout.Turns, *turn)
-	r.activeTurn = &r.rollout.Turns[len(r.rollout.Turns)-1]
+	r.rollout.EndedAt = time.Time{}
+	r.activeTurn = turn
+	if r.store != nil {
+		r.appendEventLocked(journalEvent{Kind: "begin", Turn: turn.Number, StartedAt: turn.StartedAt})
+	} else {
+		r.rollout.Turns = append(r.rollout.Turns, *turn)
+		r.activeTurn = &r.rollout.Turns[len(r.rollout.Turns)-1]
+	}
 	return r.currentTurn
 }
 
 // CompleteTurn records the end time of the current logical turn.
-func (r *Recorder) CompleteTurn() {
+func (r *Recorder) CompleteTurn() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.activeTurn != nil {
 		r.activeTurn.EndedAt = time.Now()
+		event := journalEvent{Kind: "end", Turn: r.activeTurn.Number, StartedAt: r.activeTurn.StartedAt, EndedAt: r.activeTurn.EndedAt}
 		r.activeTurn = nil
+		if r.store != nil {
+			return r.appendEventLocked(event)
+		}
 	}
+	return nil
 }
 
 // RecordToolResult fills in the result for a tool call by matching tool call ID
 // across the active turn's interactions and its aggregated tool calls.
-func (r *Recorder) RecordToolResult(toolCallID, result string, err error, duration time.Duration) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if t := r.activeTurn; t != nil {
-		setToolResult(&t.ToolCalls, toolCallID, result, err, duration)
-		for i := range t.Interactions {
-			setToolResult(&t.Interactions[i].ToolCalls, toolCallID, result, err, duration)
-		}
-	}
+func (r *Recorder) RecordToolResult(toolCallID, result string, err error, duration time.Duration) error {
+	return r.RecordToolResultsBatch([]agentcore.ToolResult{{ToolCallID: toolCallID, Result: result, Err: err, Duration: duration}})
 }
 
 // RecordToolResultsBatch fills in results for multiple tool calls at once.
-func (r *Recorder) RecordToolResultsBatch(results []agentcore.ToolResult) {
+func (r *Recorder) RecordToolResultsBatch(results []agentcore.ToolResult) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.activeTurn == nil {
-		return
+		return nil
+	}
+	if r.store != nil {
+		snapshots := make([]ToolCallSnapshot, len(results))
+		for i, result := range results {
+			snapshots[i] = ToolCallSnapshot{ID: result.ToolCallID, Result: result.Result, Duration: result.Duration.Milliseconds()}
+			if result.Err != nil {
+				snapshots[i].Error = result.Err.Error()
+			}
+		}
+		return r.appendEventLocked(journalEvent{Kind: "results", Turn: r.activeTurn.Number, StartedAt: r.activeTurn.StartedAt, Results: snapshots})
+	}
+	if r.recordErr != nil {
+		return r.recordErr
 	}
 	for _, tr := range results {
 		setToolResult(&r.activeTurn.ToolCalls, tr.ToolCallID, tr.Result, tr.Err, tr.Duration)
@@ -207,6 +230,7 @@ func (r *Recorder) RecordToolResultsBatch(results []agentcore.ToolResult) {
 			setToolResult(&r.activeTurn.Interactions[i].ToolCalls, tr.ToolCallID, tr.Result, tr.Err, tr.Duration)
 		}
 	}
+	return nil
 }
 
 func setToolResult(calls *[]ToolCallSnapshot, id, result string, err error, duration time.Duration) {
@@ -223,11 +247,17 @@ func setToolResult(calls *[]ToolCallSnapshot, id, result string, err error, dura
 }
 
 // SetError records an error on the current turn.
-func (r *Recorder) SetError(err error) {
+func (r *Recorder) SetError(err error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err == nil {
-		return
+		return nil
+	}
+	if r.store != nil {
+		return r.appendEventLocked(journalEvent{Kind: "error", Turn: r.currentTurn, Error: err.Error()})
+	}
+	if r.recordErr != nil {
+		return r.recordErr
 	}
 	if r.activeTurn != nil {
 		r.activeTurn.Error = err.Error()
@@ -235,6 +265,7 @@ func (r *Recorder) SetError(err error) {
 	if len(r.rollout.Turns) > 0 {
 		r.rollout.Turns[len(r.rollout.Turns)-1].Error = err.Error()
 	}
+	return nil
 }
 
 func (r *Recorder) Complete(ctx context.Context, req *agentcore.ProviderRequest) (*agentcore.ProviderResponse, error) {
@@ -253,43 +284,91 @@ func (r *Recorder) RecordComplete(ctx context.Context, provider agentcore.Provid
 
 func (r *Recorder) recordComplete(ctx context.Context, provider agentcore.Provider, req *agentcore.ProviderRequest) (*agentcore.ProviderResponse, error) {
 	started := time.Now()
+	turn, err := r.captureTurn(started)
+	if err != nil {
+		return nil, err
+	}
+	request, err := freezeRequest(req)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := provider.Complete(ctx, req)
-	r.recordInteraction(ctx, req, resp, err, started)
+	recordErr := r.recordInteraction(ctx, request, resp, err, started, turn)
+	if recordErr != nil {
+		return resp, errors.Join(err, recordErr)
+	}
 	return resp, err
 }
 
 func (r *Recorder) Stream(ctx context.Context, req *agentcore.ProviderRequest) (<-chan agentcore.StreamDelta, error) {
+	started := time.Now()
+	turn, err := r.captureTurn(started)
+	if err != nil {
+		return nil, err
+	}
+	request, err := freezeRequest(req)
+	if err != nil {
+		return nil, err
+	}
 	stream, err := r.inner.Stream(ctx, req)
 	if err != nil {
-		r.recordInteraction(ctx, req, nil, err, time.Now())
+		recordErr := r.recordInteraction(ctx, request, nil, err, started, turn)
+		if recordErr != nil {
+			return stream, errors.Join(err, recordErr)
+		}
 		return stream, err
 	}
 
-	started := time.Now()
 	out := make(chan agentcore.StreamDelta)
 	safego.SafeGo(func() {
 		defer close(out)
 		acc := &streamAccumulator{}
+		var terminal *agentcore.StreamDelta
+		var streamErr error
 		for delta := range stream {
 			acc.add(delta)
-			out <- delta
+			if delta.Err != nil {
+				streamErr = delta.Err
+			}
+			if delta.Done || delta.Err != nil {
+				copy := delta
+				terminal = &copy
+				continue
+			}
+			select {
+			case out <- delta:
+			case <-ctx.Done():
+				streamErr = ctx.Err()
+			}
 		}
-		r.recordInteraction(ctx, req, acc.buildResponse(), nil, started)
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
+		recordErr := r.recordInteraction(ctx, request, acc.buildResponse(), streamErr, started, turn)
+		if recordErr != nil {
+			terminal = &agentcore.StreamDelta{Done: true, Err: errors.Join(streamErr, recordErr)}
+		}
+		if terminal != nil {
+			select {
+			case out <- *terminal:
+			case <-ctx.Done():
+			}
+		}
 	}, r.logger)
 	return out, nil
 }
 
 // streamAccumulator collects streaming deltas into a complete response.
 type streamAccumulator struct {
-	content   string
-	toolCalls []agentcore.ToolCall
+	content   strings.Builder
+	toolCalls map[int64]*agentcore.ToolCall
 	usage     agentcore.TokenUsage
 	finish    string
 }
 
 func (a *streamAccumulator) add(d agentcore.StreamDelta) {
 	if d.Content != "" {
-		a.content += d.Content
+		a.content.WriteString(d.Content)
 	}
 	if d.Usage != nil {
 		a.usage = *d.Usage
@@ -298,18 +377,37 @@ func (a *streamAccumulator) add(d agentcore.StreamDelta) {
 		a.finish = d.FinishReason
 	}
 	for _, tc := range d.ToolCalls {
-		a.toolCalls = append(a.toolCalls, agentcore.ToolCall{
-			ID:        tc.ID,
-			Name:      tc.Name,
-			Arguments: tc.Arguments,
-		})
+		if a.toolCalls == nil {
+			a.toolCalls = make(map[int64]*agentcore.ToolCall)
+		}
+		call := a.toolCalls[tc.Index]
+		if call == nil {
+			call = &agentcore.ToolCall{}
+			a.toolCalls[tc.Index] = call
+		}
+		if tc.ID != "" {
+			call.ID = tc.ID
+		}
+		if tc.Name != "" {
+			call.Name = tc.Name
+		}
+		call.Arguments += tc.Arguments
 	}
 }
 
 func (a *streamAccumulator) buildResponse() *agentcore.ProviderResponse {
+	indices := make([]int64, 0, len(a.toolCalls))
+	for index := range a.toolCalls {
+		indices = append(indices, index)
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	calls := make([]agentcore.ToolCall, 0, len(indices))
+	for _, index := range indices {
+		calls = append(calls, *a.toolCalls[index])
+	}
 	return &agentcore.ProviderResponse{
-		Content:      a.content,
-		ToolCalls:    a.toolCalls,
+		Content:      a.content.String(),
+		ToolCalls:    calls,
 		Usage:        a.usage,
 		FinishReason: a.finish,
 	}
@@ -322,7 +420,7 @@ func (a *streamAccumulator) buildResponse() *agentcore.ProviderResponse {
 // the context — when a "model" component RunInfo is present, the call is the
 // main path (or a nested main call), otherwise "aux".
 func classifyKind(ctx context.Context) string {
-	if kind, ok := interactionKindFromContext(ctx); ok {
+	if kind, ok := InteractionKindFromContext(ctx); ok {
 		return kind
 	}
 	info, ok := agentcore.RunInfoFromContext(ctx)
@@ -332,37 +430,53 @@ func classifyKind(ctx context.Context) string {
 	return "aux"
 }
 
-func (r *Recorder) recordInteraction(ctx context.Context, req *agentcore.ProviderRequest, resp *agentcore.ProviderResponse, callErr error, started time.Time) {
+func (r *Recorder) captureTurn(started time.Time) (Turn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.recordErr != nil {
+		return Turn{}, r.recordErr
+	}
+	if r.activeTurn == nil {
+		r.currentTurn++
+		turn := Turn{Number: r.currentTurn, StartedAt: started}
+		r.activeTurn = &turn
+		if r.store != nil {
+			if err := r.appendEventLocked(journalEvent{Kind: "begin", Turn: turn.Number, StartedAt: turn.StartedAt}); err != nil {
+				return Turn{}, err
+			}
+		} else {
+			r.rollout.Turns = append(r.rollout.Turns, turn)
+			r.activeTurn = &r.rollout.Turns[len(r.rollout.Turns)-1]
+		}
+	}
+	return Turn{Number: r.activeTurn.Number, StartedAt: r.activeTurn.StartedAt}, nil
+}
+
+func (r *Recorder) recordInteraction(ctx context.Context, req RequestSnapshot, resp *agentcore.ProviderResponse, callErr error, started time.Time, turn Turn) error {
 	inter := buildInteraction(req, resp, callErr, started)
 	inter.Kind = classifyKind(ctx)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Ensure there is a turn to hold the interaction (e.g. an aux call that
-	// fires outside a begin/end lifecycle window).
-	if r.activeTurn == nil {
-		r.turnMu.Lock()
-		r.currentTurn++
-		turn := &Turn{Number: r.currentTurn, StartedAt: started}
-		r.rollout.Turns = append(r.rollout.Turns, *turn)
-		r.activeTurn = &r.rollout.Turns[len(r.rollout.Turns)-1]
-		r.turnMu.Unlock()
+	if r.store != nil {
+		return r.appendEventLocked(journalEvent{Kind: "interaction", Turn: turn.Number, StartedAt: turn.StartedAt, Interaction: &inter})
 	}
-
-	r.activeTurn.Interactions = append(r.activeTurn.Interactions, inter)
+	target := &r.rollout.Turns[turn.Number-1]
+	target.Interactions = append(target.Interactions, inter)
 
 	// Aggregate the tool calls from the main interaction onto the turn so
 	// replay/diff operate on the primary tool path.
 	if inter.Kind == "main" {
-		r.activeTurn.ToolCalls = append(append([]ToolCallSnapshot{}, inter.ToolCalls...), r.activeTurn.ToolCalls...)
+		target.ToolCalls = append(append([]ToolCallSnapshot{}, inter.ToolCalls...), target.ToolCalls...)
 	}
+	return nil
 }
 
-func buildInteraction(req *agentcore.ProviderRequest, resp *agentcore.ProviderResponse, callErr error, started time.Time) Interaction {
+func buildInteraction(req RequestSnapshot, resp *agentcore.ProviderResponse, callErr error, started time.Time) Interaction {
 	inter := Interaction{
 		StartedAt: started,
-		Request:   snapshotRequest(req),
+		Request:   req,
 	}
 	if resp != nil {
 		inter.Response = snapshotResponse(resp)
@@ -396,6 +510,7 @@ func snapshotRequest(req *agentcore.ProviderRequest) RequestSnapshot {
 	snap.Messages = make([]MessageSnapshot, len(req.Messages))
 	for i, m := range req.Messages {
 		ms := MessageSnapshot{
+			ID: m.ID, Type: m.Type, Metadata: m.Metadata, Blocks: m.Blocks, InvocationID: m.InvocationID, CacheControl: m.CacheControl,
 			Role:       string(m.Role),
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
@@ -451,6 +566,21 @@ func snapshotRequest(req *agentcore.ProviderRequest) RequestSnapshot {
 	}
 
 	return snap
+}
+
+func freezeRequest(req *agentcore.ProviderRequest) (RequestSnapshot, error) {
+	if req == nil {
+		return RequestSnapshot{}, fmt.Errorf("cannot record a nil provider request")
+	}
+	data, err := json.Marshal(snapshotRequest(req))
+	if err != nil {
+		return RequestSnapshot{}, fmt.Errorf("encode provider request: %w", err)
+	}
+	var copy RequestSnapshot
+	if err := json.Unmarshal(data, &copy); err != nil {
+		return RequestSnapshot{}, err
+	}
+	return copy, nil
 }
 
 func snapshotResponse(resp *agentcore.ProviderResponse) ResponseSnapshot {

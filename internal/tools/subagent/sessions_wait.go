@@ -47,7 +47,8 @@ func isTerminalStatus(status string) bool {
 // (ids, tasks, states) — never full outputs: each child's result is delivered
 // to the parent inbox on completion (auto-drained on the next run, or steered
 // into the current run by the completion notification).
-func BuildSessionsWaitTool(registry *SubagentRegistry) *agentcore.Tool {
+// steeringPending observes the owning agent's queue; nil disables steering wakeups.
+func BuildSessionsWaitTool(registry *SubagentRegistry, steeringPending func() int64) *agentcore.Tool {
 	seen := &waitSeen{seen: make(map[string]bool)}
 	return &agentcore.Tool{
 		Name: "sessions_wait",
@@ -61,6 +62,8 @@ func BuildSessionsWaitTool(registry *SubagentRegistry) *agentcore.Tool {
 			"- With agent_ids: block until ALL listed agents reach a terminal state.",
 			"- Call again (without agent_ids) to keep collecting completions while other agents",
 			"  keep running.",
+			"- Pending steering interrupts either wait mode without cancelling the run or children.",
+			"  Returns interrupted=true and reason=steering; handle the injected message before waiting again.",
 		}, "\n"),
 		Parameters: map[string]any{
 			"type": "object",
@@ -81,86 +84,94 @@ func BuildSessionsWaitTool(registry *SubagentRegistry) *agentcore.Tool {
 				AgentIDs       []string `json:"agent_ids"`
 				TimeoutSeconds int      `json:"timeout_seconds"`
 			}
-			json.Unmarshal(args, &params)
+			if err := json.Unmarshal(args, &params); err != nil {
+				return nil, fmt.Errorf("invalid sessions_wait arguments: %w", err)
+			}
 			if params.TimeoutSeconds <= 0 {
 				params.TimeoutSeconds = 300
 			}
 
-			deadline := time.After(time.Duration(params.TimeoutSeconds) * time.Second)
+			deadline := time.NewTimer(time.Duration(params.TimeoutSeconds) * time.Second)
+			defer deadline.Stop()
 			tick := time.NewTicker(200 * time.Millisecond)
 			defer tick.Stop()
 
-			// Targeted mode: block until every listed agent is terminal.
-			if len(params.AgentIDs) > 0 {
-				for _, id := range params.AgentIDs {
-					if _, ok := registry.Get(id); !ok {
-						return nil, fmt.Errorf("agent %q not found", id)
-					}
-				}
-				for {
-					select {
-					case <-deadline:
-						return map[string]any{
-							"timed_out": true,
-							"agents":    summarizeRuns(registry, params.AgentIDs),
-							"running":   summarizeRuns(registry, registry.ActiveIDs()),
-						}, nil
-					case <-tick.C:
-						allDone := true
-						for _, id := range params.AgentIDs {
-							r, ok := registry.Get(id)
-							if !ok || !isTerminalStatus(r.Status) {
-								allDone = false
-								break
-							}
-						}
-						if allDone {
-							seen.mark(params.AgentIDs)
-							allSucceeded := true
-							for _, id := range params.AgentIDs {
-								run, _ := registry.Get(id)
-								allSucceeded = allSucceeded && run != nil && run.Status == "completed"
-							}
-							return map[string]any{
-								"all_finished":  true,
-								"all_completed": allSucceeded,
-								"all_succeeded": allSucceeded,
-								"agents":        summarizeRuns(registry, params.AgentIDs),
-								"guidance":      waitGuidance,
-							}, nil
-						}
-					case <-ctx.Done():
-						return nil, fmt.Errorf("cancelled")
-					}
+			for _, id := range params.AgentIDs {
+				if _, ok := registry.Get(id); !ok {
+					return nil, fmt.Errorf("agent %q not found", id)
 				}
 			}
 
-			// Mailbox mode: return as soon as any unseen agent is terminal.
 			for {
-				updated, running := splitUnseen(registry, seen)
-				if len(updated) > 0 {
-					ids := make([]string, len(updated))
-					for i, u := range updated {
-						ids[i] = u["id"].(string)
+				if err := ctx.Err(); err != nil {
+					return nil, fmt.Errorf("sessions_wait: %w", err)
+				}
+				// Observe, but do not drain: the agent loop owns message delivery.
+				if steeringPending != nil && steeringPending() > 0 {
+					result := map[string]any{
+						"interrupted": true,
+						"reason":      "steering",
+						"running":     summarizeRuns(registry, registry.ActiveIDs()),
+						"guidance":    "Handle the pending steering message before waiting again. The run and child tasks were not cancelled. " + waitGuidance,
 					}
-					seen.mark(ids)
-					return map[string]any{
-						"updated":  updated,
-						"running":  running,
-						"guidance": waitGuidance,
-					}, nil
+					if len(params.AgentIDs) > 0 {
+						result["agents"] = summarizeRuns(registry, params.AgentIDs)
+					}
+					return result, nil
+				}
+
+				if len(params.AgentIDs) > 0 {
+					allDone, allSucceeded := true, true
+					agents := make([]map[string]any, 0, len(params.AgentIDs))
+					for _, id := range params.AgentIDs {
+						run, ok := registry.Get(id)
+						if !ok {
+							allDone = false
+							continue
+						}
+						agents = append(agents, runSummary(run))
+						allDone = allDone && isTerminalStatus(run.Status)
+						allSucceeded = allSucceeded && run.Status == "completed"
+					}
+					if allDone {
+						seen.mark(params.AgentIDs)
+						return map[string]any{
+							"all_finished":  true,
+							"all_completed": allSucceeded,
+							"all_succeeded": allSucceeded,
+							"agents":        agents,
+							"guidance":      waitGuidance,
+						}, nil
+					}
+				} else {
+					updated, running := splitUnseen(registry, seen)
+					if len(updated) > 0 {
+						ids := make([]string, len(updated))
+						for i, u := range updated {
+							ids[i] = u["id"].(string)
+						}
+						seen.mark(ids)
+						return map[string]any{
+							"updated":  updated,
+							"running":  running,
+							"guidance": waitGuidance,
+						}, nil
+					}
 				}
 				select {
-				case <-deadline:
-					return map[string]any{
+				case <-deadline.C:
+					result := map[string]any{
 						"timed_out": true,
-						"running":   running,
+						"running":   summarizeRuns(registry, registry.ActiveIDs()),
 						"guidance":  waitGuidance,
-					}, nil
+					}
+					if len(params.AgentIDs) > 0 {
+						result["agents"] = summarizeRuns(registry, params.AgentIDs)
+					}
+					return result, nil
 				case <-tick.C:
-					// re-check on next iteration
 				case <-ctx.Done():
-					return nil, fmt.Errorf("cancelled")
+					return nil, fmt.Errorf("sessions_wait: %w", ctx.Err())
 				}
 			}
 		},

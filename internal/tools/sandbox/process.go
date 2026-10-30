@@ -1,17 +1,19 @@
 package sandbox
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/covoyage/covo-agent/internal/outputcapture"
 	"github.com/covoyage/covo-agent/internal/safego"
 	ossandbox "github.com/covoyage/covo-agent/internal/sandbox/ossandbox"
 	"github.com/covoyage/covonaut/agentcore"
@@ -25,19 +27,26 @@ const (
 )
 
 type ProcessSession struct {
-	ID           string
-	Command      string
-	CWD          string
-	PID          int
-	process      *os.Process
-	stdin        io.WriteCloser
-	startedAt    time.Time
-	exited       bool
-	exitCode     int
-	outputBuffer string
-	waitDone     chan struct{}
-	PTY          bool
-	mu           sync.Mutex
+	ID                  string
+	Command             string
+	CWD                 string
+	PID                 int
+	process             *os.Process
+	stdin               io.WriteCloser
+	startedAt           time.Time
+	exited              bool
+	exitCode            int
+	output              *outputcapture.Buffer
+	outputDone          bool
+	outputDrainTimedOut bool
+	outputReadErr       error
+	waitErr             error
+	waitDone            chan struct{}
+	PTY                 bool
+	mu                  sync.Mutex
+	stdinMu             sync.Mutex
+	controlMu           sync.Mutex
+	waitOnce            sync.Once
 }
 
 type pollState struct {
@@ -144,7 +153,9 @@ func (s *ProcessStore) Spawn(command string, cwd string, usePTY bool) (*ProcessS
 		startedAt: time.Now(),
 		waitDone:  make(chan struct{}),
 		PTY:       usePTY,
+		output:    outputcapture.New(maxOutputChars),
 	}
+	var reader io.ReadCloser
 
 	if usePTY {
 		ensurePTYTerm(cmd)
@@ -155,39 +166,41 @@ func (s *ProcessStore) Spawn(command string, cwd string, usePTY bool) (*ProcessS
 		session.PID = cmd.Process.Pid
 		session.process = cmd.Process
 		session.stdin = ptmx
-		safego.SafeGo(func() {
-			s.readerLoop(session, cmd, ptmx)
-			_ = ptmx.Close()
-		}, nil)
+		reader = ptmx
 	} else {
-		stdout, err := cmd.StdoutPipe()
+		stdout, writer, err := os.Pipe()
 		if err != nil {
 			return nil, fmt.Errorf("create stdout pipe: %w", err)
 		}
-		cmd.Stderr = cmd.Stdout
+		cmd.Stdout, cmd.Stderr = writer, writer
 
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
+			stdout.Close()
+			writer.Close()
 			return nil, fmt.Errorf("create stdin pipe: %w", err)
 		}
 
 		configureProcessGroup(cmd)
 
 		if err := cmd.Start(); err != nil {
+			stdout.Close()
+			writer.Close()
+			stdin.Close()
 			return nil, fmt.Errorf("start command: %w", err)
 		}
 		session.PID = cmd.Process.Pid
 		session.process = cmd.Process
 		session.stdin = stdin
-		safego.SafeGo(func() {
-			s.readerLoop(session, cmd, stdout)
-		}, nil)
+		writer.Close()
+		reader = stdout
 	}
 
 	s.mu.Lock()
 	s.pruneIfNeeded()
 	s.running[id] = session
 	s.mu.Unlock()
+	safego.SafeGo(func() { s.readerLoop(session, cmd, reader) }, nil)
 
 	return session, nil
 }
@@ -205,27 +218,11 @@ func ensurePTYTerm(cmd *exec.Cmd) {
 	cmd.Env = append(env, "TERM=xterm-256color")
 }
 
-func (s *ProcessStore) readerLoop(session *ProcessSession, cmd *exec.Cmd, stdout io.Reader) {
-	reader := bufio.NewReaderSize(stdout, 4096)
-	buf := make([]byte, 4096)
-	for {
-		n, err := reader.Read(buf)
-		if n > 0 {
-			chunk := string(buf[:n])
-			session.mu.Lock()
-			session.outputBuffer += chunk
-			if len(session.outputBuffer) > maxOutputChars {
-				session.outputBuffer = session.outputBuffer[len(session.outputBuffer)-maxOutputChars:]
-			}
-			session.mu.Unlock()
-		}
-		if err != nil {
-			break
-		}
-	}
-
-	_ = cmd.Wait()
-	exitCode := 0
+func (s *ProcessStore) readerLoop(session *ProcessSession, cmd *exec.Cmd, stdout io.ReadCloser) {
+	readDone := make(chan error, 1)
+	go func() { _, err := io.Copy(session.output, stdout); readDone <- err }()
+	waitErr := cmd.Wait()
+	exitCode := -1
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
 	}
@@ -233,10 +230,57 @@ func (s *ProcessStore) readerLoop(session *ProcessSession, cmd *exec.Cmd, stdout
 	session.mu.Lock()
 	session.exited = true
 	session.exitCode = exitCode
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			session.waitErr = waitErr
+		}
+	}
 	session.mu.Unlock()
-	close(session.waitDone)
-
+	timer := time.NewTimer(outputcapture.DrainTimeoutSeconds * time.Second)
+	defer timer.Stop()
+	var readErr error
+	drainTimedOut := false
+	select {
+	case readErr = <-readDone:
+	case <-timer.C:
+		drainTimedOut = true
+		stdout.Close()
+		readErr = <-readDone
+	}
+	stdout.Close()
+	if (drainTimedOut && errors.Is(readErr, os.ErrClosed)) || (session.PTY && errors.Is(readErr, syscall.EIO)) {
+		readErr = nil
+	}
+	session.mu.Lock()
+	session.outputDone = true
+	session.outputDrainTimedOut = drainTimedOut
+	session.outputReadErr = readErr
+	session.mu.Unlock()
 	s.moveToFinished(session)
+	session.waitOnce.Do(func() { close(session.waitDone) })
+}
+
+func (session *ProcessSession) snapshot(limit int) outputcapture.Snapshot {
+	if session.output == nil {
+		return outputcapture.Snapshot{}
+	}
+	return session.output.Snapshot(limit)
+}
+
+func (session *ProcessSession) addOutputMetadata(result map[string]any, snapshot outputcapture.Snapshot) {
+	result["output_bytes"] = snapshot.TotalBytes
+	result["retained_bytes"] = snapshot.RetainedBytes
+	result["omitted_bytes"] = snapshot.OmittedBytes
+	result["truncated"] = snapshot.OmittedBytes > 0
+	result["output_complete"] = session.exited && session.outputDone && !session.outputDrainTimedOut && session.outputReadErr == nil
+	result["output_drain_timed_out"] = session.outputDrainTimedOut
+	if session.outputReadErr != nil {
+		result["output_error"] = session.outputReadErr.Error()
+	}
+	if session.waitErr != nil {
+		result["process_error"] = session.waitErr.Error()
+	}
 }
 
 func (s *ProcessStore) moveToFinished(session *ProcessSession) {
@@ -291,12 +335,9 @@ func (s *ProcessStore) sessionToMap(session *ProcessSession, now time.Time) map[
 	}
 	if session.exited {
 		entry["exit_code"] = session.exitCode
-		preview := session.outputBuffer
-		if len(preview) > 200 {
-			preview = preview[len(preview)-200:]
-		}
-		entry["output_preview"] = preview
+		entry["output_preview"] = session.snapshot(200).Text
 	}
+	session.addOutputMetadata(entry, session.snapshot(200))
 	return entry
 }
 
@@ -312,11 +353,11 @@ func (s *ProcessStore) Poll(id string) map[string]any {
 
 	session.mu.Lock()
 	exited := session.exited
-	preview := session.outputBuffer
-	if len(preview) > 1000 {
-		preview = preview[len(preview)-1000:]
-	}
-	newOutput := len(preview) > 0 && !exited
+	exitCode := session.exitCode
+	snapshot := session.snapshot(1000)
+	newOutput := snapshot.TotalBytes > 0 && !exited
+	metadata := make(map[string]any)
+	session.addOutputMetadata(metadata, snapshot)
 	session.mu.Unlock()
 
 	var retryMs int
@@ -333,12 +374,15 @@ func (s *ProcessStore) Poll(id string) map[string]any {
 		"pid":            session.PID,
 		"uptime_seconds": int(time.Since(session.startedAt).Seconds()),
 		"pty":            session.PTY,
-		"output_preview": preview,
+		"output_preview": snapshot.Text,
 	}
 	if exited {
-		result["exit_code"] = session.exitCode
+		result["exit_code"] = exitCode
 	} else if retryMs > 0 {
 		result["retry_in_ms"] = retryMs
+	}
+	for key, value := range metadata {
+		result[key] = value
 	}
 	return result
 }
@@ -352,7 +396,11 @@ func (s *ProcessStore) ReadLog(id string, offset, limit int) map[string]any {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	lines := strings.Split(session.outputBuffer, "\n")
+	if offset < 0 || limit < 0 {
+		return map[string]any{"status": "error", "error": "offset and limit must not be negative"}
+	}
+	snapshot := session.snapshot(maxOutputChars)
+	lines := strings.Split(snapshot.Text, "\n")
 	totalLines := len(lines)
 
 	var selected []string
@@ -366,21 +414,20 @@ func (s *ProcessStore) ReadLog(id string, offset, limit int) map[string]any {
 		if offset >= totalLines {
 			selected = []string{}
 		} else {
-			end := offset + limit
-			if end > totalLines {
-				end = totalLines
-			}
+			end := offset + min(limit, totalLines-offset)
 			selected = lines[offset:end]
 		}
 	}
 
-	return map[string]any{
+	result := map[string]any{
 		"session_id":  session.ID,
 		"status":      map[bool]string{true: "exited", false: "running"}[session.exited],
 		"output":      strings.Join(selected, "\n"),
 		"total_lines": totalLines,
 		"showing":     fmt.Sprintf("%d lines", len(selected)),
 	}
+	session.addOutputMetadata(result, snapshot)
+	return result
 }
 
 func (s *ProcessStore) Wait(id string, timeout int) map[string]any {
@@ -400,27 +447,29 @@ func (s *ProcessStore) Wait(id string, timeout int) map[string]any {
 	case <-session.waitDone:
 		session.mu.Lock()
 		defer session.mu.Unlock()
-		output := session.outputBuffer
-		if len(output) > 2000 {
-			output = output[len(output)-2000:]
-		}
-		return map[string]any{
+		snapshot := session.snapshot(2000)
+		result := map[string]any{
 			"status":    "exited",
 			"exit_code": session.exitCode,
-			"output":    output,
+			"output":    snapshot.Text,
 		}
+		session.addOutputMetadata(result, snapshot)
+		return result
 	case <-timer.C:
 		session.mu.Lock()
 		defer session.mu.Unlock()
-		output := session.outputBuffer
-		if len(output) > 1000 {
-			output = output[len(output)-1000:]
+		snapshot := session.snapshot(1000)
+		result := map[string]any{
+			"status":         "timeout",
+			"output":         snapshot.Text,
+			"timeout_note":   fmt.Sprintf("Waited %ds for process completion and output drain", timeout),
+			"process_exited": session.exited,
 		}
-		return map[string]any{
-			"status":       "timeout",
-			"output":       output,
-			"timeout_note": fmt.Sprintf("Waited %ds, process still running", timeout),
+		if session.exited {
+			result["exit_code"] = session.exitCode
 		}
+		session.addOutputMetadata(result, snapshot)
+		return result
 	}
 }
 
@@ -429,6 +478,8 @@ func (s *ProcessStore) Kill(id string) map[string]any {
 	if session == nil {
 		return notFoundResult(id)
 	}
+	session.controlMu.Lock()
+	defer session.controlMu.Unlock()
 
 	session.mu.Lock()
 	if session.exited {
@@ -440,21 +491,9 @@ func (s *ProcessStore) Kill(id string) map[string]any {
 
 	terminationErr := terminateProcessTree(session.PID, proc, 3*time.Second)
 
-	session.mu.Lock()
-	session.exited = true
-	session.exitCode = -15
-	session.mu.Unlock()
-	// waitDone may already be closed by readerLoop; closing again panics.
-	// Use a select to safely close only if not already closed.
-	select {
-	case <-session.waitDone:
-	default:
-		close(session.waitDone)
-	}
-	s.moveToFinished(session)
-
 	result := map[string]any{"status": "killed", "session_id": session.ID}
 	if terminationErr != nil {
+		result["status"] = "error"
 		result["warning"] = terminationErr.Error()
 	}
 	return result
@@ -466,17 +505,23 @@ func (s *ProcessStore) WriteStdin(id string, data string) map[string]any {
 		return notFoundResult(id)
 	}
 
+	session.stdinMu.Lock()
+	defer session.stdinMu.Unlock()
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	if session.exited {
+		session.mu.Unlock()
 		return map[string]any{"status": "already_exited", "error": "Process has already finished"}
 	}
-	if session.stdin == nil {
+	stdin := session.stdin
+	session.mu.Unlock()
+	if stdin == nil {
 		return map[string]any{"status": "error", "error": "Stdin not available"}
 	}
 
-	if _, err := session.stdin.Write([]byte(data)); err != nil {
+	if n, err := stdin.Write([]byte(data)); err != nil {
 		return map[string]any{"status": "error", "error": err.Error()}
+	} else if n != len(data) {
+		return map[string]any{"status": "error", "error": io.ErrShortWrite.Error()}
 	}
 	return map[string]any{"status": "ok", "bytes_written": len(data)}
 }
@@ -507,19 +552,33 @@ func (s *ProcessStore) SendKeys(id string, keys string) map[string]any {
 	session.mu.Unlock()
 
 	var warnings []string
-	if len(payload) > 0 {
-		if stdin == nil {
-			warnings = append(warnings, "stdin not available")
-		} else if _, err := stdin.Write(payload); err != nil {
-			warnings = append(warnings, err.Error())
-		}
-	}
 	// Pipe stdin cannot deliver SIGINT/SIGTSTP; signal the process group.
 	// A PTY already received the control bytes (C-c / C-z), so skip extra signals.
 	if !usePTY {
 		for _, sig := range signals {
 			if err := signalProcess(pid, proc, sig); err != nil {
 				warnings = append(warnings, err.Error())
+			}
+		}
+		filtered := payload[:0]
+		for _, value := range payload {
+			if value != 0x03 && value != 0x1a {
+				filtered = append(filtered, value)
+			}
+		}
+		payload = filtered
+	}
+	if len(payload) > 0 {
+		if stdin == nil {
+			warnings = append(warnings, "stdin not available")
+		} else {
+			session.stdinMu.Lock()
+			n, err := stdin.Write(payload)
+			session.stdinMu.Unlock()
+			if err != nil {
+				warnings = append(warnings, err.Error())
+			} else if n != len(payload) {
+				warnings = append(warnings, io.ErrShortWrite.Error())
 			}
 		}
 	}
@@ -547,18 +606,21 @@ func (s *ProcessStore) CloseStdin(id string) map[string]any {
 	}
 
 	session.mu.Lock()
-	defer session.mu.Unlock()
 	if session.exited {
+		session.mu.Unlock()
 		return map[string]any{"status": "already_exited", "error": "Process has already finished"}
 	}
 	if session.stdin == nil {
+		session.mu.Unlock()
 		return map[string]any{"status": "error", "error": "Stdin not available"}
 	}
 
-	if err := session.stdin.Close(); err != nil {
+	stdin := session.stdin
+	session.stdin = nil
+	session.mu.Unlock()
+	if err := stdin.Close(); err != nil {
 		return map[string]any{"status": "error", "error": err.Error()}
 	}
-	session.stdin = nil
 	return map[string]any{"status": "ok", "message": "stdin closed"}
 }
 
@@ -595,7 +657,7 @@ func BuildProcessTool(store *ProcessStore) *agentcore.Tool {
 			"  'list'  — Show all running and recently-finished processes",
 			"  'spawn' — Start a new background process (returns session_id)",
 			"  'poll'  — Check status and get latest output",
-			"  'log'   — Read full output with pagination (offset/limit by lines)",
+			"  'log'   — Read retained head/tail output with pagination (offset/limit by lines)",
 			"  'wait'  — Block until process exits or timeout",
 			"  'kill'  — Terminate a running process (sends SIGTERM, then SIGKILL)",
 			"  'write' — Send raw data to process stdin (no newline appended)",
@@ -609,6 +671,8 @@ func BuildProcessTool(store *ProcessStore) *agentcore.Tool {
 			"On a pipe, C-c also sends SIGINT to the process group.",
 			"",
 			"For long-running tasks like dev servers, build watchers, or data processing.",
+			"Output retains at most 200,000 bytes per process. Omission notices and byte counts report truncation.",
+			"exit_code describes the process; output_complete/output_drain_timed_out describe pipe capture.",
 		}, "\n"),
 		Parameters: map[string]any{
 			"type": "object",

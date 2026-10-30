@@ -409,7 +409,7 @@ func TestSessionsSpawnBackgroundErrorPersists(t *testing.T) {
 				}
 				return "", fmt.Errorf("provider failed password=private-value")
 			}
-			tool := BuildSessionsSpawnTool(runner, nil, nil, nil, registry, func(_, _, _ string, err error) { completed <- err })
+			tool := BuildSessionsSpawnTool(runner, nil, nil, nil, registry, func(_ context.Context, _, _, _ string, err error) { completed <- err })
 			result, err := tool.Func(context.Background(), json.RawMessage(`{"task":"test","background":true}`))
 			if err != nil {
 				t.Fatal(err)

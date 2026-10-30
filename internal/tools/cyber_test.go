@@ -303,7 +303,7 @@ func TestSubagentInboxPreservesSafeFailure(t *testing.T) {
 	if extension.InboxStore() == nil {
 		t.Fatal("inbox initialization failed")
 	}
-	extension.onSpawnComplete("sub-1", "check token=private-task", "", fmt.Errorf("spawn failed password=private-password https://user:private-userinfo@app.test/?token=private-query %s", strings.Repeat("\u754c", 5000)))
+	extension.onSpawnComplete(context.Background(), "sub-1", "check token=private-task", "", fmt.Errorf("spawn failed password=private-password https://user:private-userinfo@app.test/?token=private-query %s", strings.Repeat("\u754c", 5000)))
 	messages, err := extension.InboxStore().Drain("parent")
 	if err != nil || len(messages) != 1 {
 		t.Fatalf("missing persisted completion: %+v, %v", messages, err)

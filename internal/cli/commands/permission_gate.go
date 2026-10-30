@@ -144,13 +144,15 @@ func safePatternToken(s string) string {
 }
 
 type PermissionGate struct {
-	app         *chat.ChatApp
-	mu          sync.Mutex
-	requestOnce sync.Once
-	requestSlot chan struct{}
-	ch          chan ApprovalChoice
-	pendingTool string
-	pendingArgs string
+	app                        *chat.ChatApp
+	mu                         sync.Mutex
+	requestOnce                sync.Once
+	requestSlot                chan struct{}
+	ch                         chan ApprovalChoice
+	pendingTool                string
+	pendingArgs                string
+	humanPending               *pendingHumanCheckpoint
+	showHumanCheckpointOverlay func(string, func(approval.HumanCheckpointChoice), func()) func()
 
 	// YoloMode bypasses all tool approval prompts when true.
 	YoloMode bool
@@ -335,7 +337,7 @@ func (pg *PermissionGate) Respond(choice ApprovalChoice) {
 func (pg *PermissionGate) HasPending() bool {
 	pg.mu.Lock()
 	defer pg.mu.Unlock()
-	return pg.ch != nil
+	return pg.ch != nil || pg.humanPending != nil
 }
 
 func buildSummary(toolName string, argsJSON []byte) string {

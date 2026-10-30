@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	sessiondb "github.com/covoyage/covo-agent/internal/session/sqlite"
 	"github.com/covoyage/covo-agent/internal/session/sqlitefs"
 	_ "modernc.org/sqlite"
 )
@@ -28,6 +29,10 @@ func NewStore(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
+	if err := sessiondb.RetryWriterAdmission(context.Background(), func() error { return db.Ping() }); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect rollout sqlite: %w", err)
+	}
 
 	s := &Store{db: db, dir: dir}
 	if err := s.migrate(); err != nil {
@@ -43,7 +48,16 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate() error {
-	if _, err := s.db.Exec(`
+	var tx *sql.Tx
+	if err := sessiondb.RetryWriterAdmission(context.Background(), func() error {
+		var err error
+		tx, err = s.db.Begin()
+		return err
+	}); err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
 		CREATE TABLE IF NOT EXISTS rollouts (
 			id          TEXT PRIMARY KEY,
 			session_id  TEXT NOT NULL,
@@ -58,18 +72,63 @@ func (s *Store) migrate() error {
 			turns_json  TEXT DEFAULT '[]',
 			parent_id   TEXT DEFAULT '',
 			edges_json  TEXT DEFAULT '[]',
-			created_at  INTEGER DEFAULT (unixepoch())
+			created_at  INTEGER DEFAULT (unixepoch()),
+			journaled   INTEGER NOT NULL DEFAULT 0,
+			event_count INTEGER NOT NULL DEFAULT 0
 		);
 	`); err != nil {
 		return err
 	}
 
-	// Idempotently add columns to databases created before they existed.
-	// Missing table/column errors are ignored on purpose.
-	_, _ = s.db.Exec(`ALTER TABLE rollouts ADD COLUMN parent_id TEXT DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE rollouts ADD COLUMN edges_json TEXT DEFAULT '[]'`)
+	rows, err := tx.Query(`PRAGMA table_info(rollouts)`)
+	if err != nil {
+		return err
+	}
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var cid, notNull, primary int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primary); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for name, declaration := range map[string]string{
+		"parent_id": "TEXT DEFAULT ''", "edges_json": "TEXT DEFAULT '[]'", "journaled": "INTEGER NOT NULL DEFAULT 0",
+		"event_count":       "INTEGER NOT NULL DEFAULT 0",
+		"history_json":      "TEXT NOT NULL DEFAULT '[]'",
+		"mcp_evidence_json": "TEXT NOT NULL DEFAULT '[]'",
+	} {
+		if !columns[name] {
+			if _, err := tx.Exec(`ALTER TABLE rollouts ADD COLUMN ` + name + ` ` + declaration); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS rollout_events(
+		rollout_id TEXT NOT NULL REFERENCES rollouts(id) ON DELETE CASCADE,
+		seq INTEGER NOT NULL,
+		data_json TEXT NOT NULL,
+		PRIMARY KEY(rollout_id,seq)
+	)`); err != nil {
+		return err
+	}
+	if !columns["event_count"] {
+		if _, err := tx.Exec(`UPDATE rollouts SET event_count=(
+			SELECT COALESCE(MAX(seq),0) FROM rollout_events WHERE rollout_id=rollouts.id
+		) WHERE journaled=1`); err != nil {
+			return err
+		}
+	}
 
-	if _, err := s.db.Exec(`
+	if _, err := tx.Exec(`
 		CREATE INDEX IF NOT EXISTS idx_rollouts_session ON rollouts(session_id);
 		CREATE INDEX IF NOT EXISTS idx_rollouts_model ON rollouts(model);
 		CREATE INDEX IF NOT EXISTS idx_rollouts_started ON rollouts(started_at);
@@ -77,7 +136,7 @@ func (s *Store) migrate() error {
 	`); err != nil {
 		return err
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Save persists a complete rollout to the database.
@@ -101,16 +160,24 @@ func (s *Store) Save(ctx context.Context, r *Rollout) error {
 	if err != nil {
 		return fmt.Errorf("marshal edges: %w", err)
 	}
+	historyJSON, err := json.Marshal(r.History)
+	if err != nil {
+		return fmt.Errorf("marshal observed history: %w", err)
+	}
+	evidenceJSON, err := json.Marshal(r.MCPEvidence)
+	if err != nil {
+		return fmt.Errorf("marshal MCP evidence: %w", err)
+	}
 
 	_, err = s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO rollouts
 			(id, session_id, provider, model, cwd, started_at, ended_at,
-			 turn_count, config_json, metadata, turns_json, parent_id, edges_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 turn_count, config_json, metadata, turns_json, parent_id, edges_json, created_at,history_json,mcp_evidence_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
 		r.ID, r.SessionID, r.Provider, r.Model, r.CWD,
 		r.StartedAt.Unix(), r.EndedAt.Unix(),
 		len(r.Turns), string(configJSON), string(metaJSON), string(turnsJSON),
-		r.ParentID, string(edgesJSON), time.Now().Unix(),
+		r.ParentID, string(edgesJSON), time.Now().Unix(), string(historyJSON), string(evidenceJSON),
 	)
 	return err
 }
@@ -120,12 +187,24 @@ func (s *Store) Get(ctx context.Context, id string) (*Rollout, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	row := s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	row := tx.QueryRowContext(ctx, `
 		SELECT id, session_id, provider, model, cwd, started_at, ended_at,
-		       turn_count, config_json, metadata, turns_json, parent_id, edges_json
+		       turn_count, config_json, metadata, turns_json, parent_id, edges_json, journaled, event_count,history_json,mcp_evidence_json
 		FROM rollouts WHERE id = ?`, id)
 
-	return s.scanRollout(row)
+	rollout, err := s.scanRollout(ctx, tx, row)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rollout, nil
 }
 
 // List returns rollouts matching the filter, most recent first.
@@ -188,23 +267,27 @@ func (s *Store) List(ctx context.Context, filter ListFilter) ([]RolloutSummary, 
 // by the given rollout, via parent_id links. The result is unordered.
 func (s *Store) Descendants(ctx context.Context, parentID string) ([]*Rollout, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM rollouts WHERE parent_id = ?`, parentID)
 	if err != nil {
+		s.mu.RUnlock()
 		return nil, err
 	}
-	defer rows.Close()
 
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			s.mu.RUnlock()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
+	err = rows.Err()
+	rows.Close()
+	s.mu.RUnlock()
+	if err != nil {
 		return nil, err
 	}
 
@@ -212,12 +295,12 @@ func (s *Store) Descendants(ctx context.Context, parentID string) ([]*Rollout, e
 	for _, id := range ids {
 		r, err := s.Get(ctx, id)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, r)
 		grand, err := s.Descendants(ctx, id)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, grand...)
 	}
@@ -263,14 +346,16 @@ type RolloutSummary struct {
 	TurnCount int       `json:"turn_count"`
 }
 
-func (s *Store) scanRollout(row *sql.Row) (*Rollout, error) {
+func (s *Store) scanRollout(ctx context.Context, tx *sql.Tx, row *sql.Row) (*Rollout, error) {
 	var r Rollout
-	var configJSON, metaJSON, turnsJSON, edgesJSON string
+	var configJSON, metaJSON, turnsJSON, edgesJSON, historyJSON, evidenceJSON string
 	var startedAt, endedAt int64
 	var turnCount int // DB column only, actual count derived from turns slice
+	var journaled int
+	var eventCount int
 
 	err := row.Scan(&r.ID, &r.SessionID, &r.Provider, &r.Model, &r.CWD,
-		&startedAt, &endedAt, &turnCount, &configJSON, &metaJSON, &turnsJSON, &r.ParentID, &edgesJSON)
+		&startedAt, &endedAt, &turnCount, &configJSON, &metaJSON, &turnsJSON, &r.ParentID, &edgesJSON, &journaled, &eventCount, &historyJSON, &evidenceJSON)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("rollout not found")
@@ -292,6 +377,17 @@ func (s *Store) scanRollout(row *sql.Row) (*Rollout, error) {
 	}
 	if err := json.Unmarshal([]byte(edgesJSON), &r.Edges); err != nil {
 		return nil, fmt.Errorf("unmarshal edges: %w", err)
+	}
+	if err := json.Unmarshal([]byte(historyJSON), &r.History); err != nil {
+		return nil, fmt.Errorf("unmarshal observed history: %w", err)
+	}
+	if err := json.Unmarshal([]byte(evidenceJSON), &r.MCPEvidence); err != nil {
+		return nil, fmt.Errorf("unmarshal MCP evidence: %w", err)
+	}
+	if journaled != 0 {
+		if err := s.loadEvents(ctx, tx, &r, eventCount); err != nil {
+			return nil, err
+		}
 	}
 
 	return &r, nil

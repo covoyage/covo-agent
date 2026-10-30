@@ -236,7 +236,7 @@ func (s *interactiveSession) buildChatApp(slashSuggestions, atSuggestions []core
 			}
 		},
 		CanInterrupt: func() bool {
-			return s.sideBusy.Load()
+			return s.sideBusy.Load() || s.busy.Load()
 		},
 		OnHistoryJump: s.handleHistoryJump,
 		OnImagePaste: func() {

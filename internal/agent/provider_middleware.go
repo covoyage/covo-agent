@@ -12,7 +12,7 @@ import (
 type ProviderMiddleware func(agentcore.Provider) agentcore.Provider
 
 // ApplyProviderMiddleware chains middlewares onto a provider.
-// The first middleware wraps the outermost layer.
+// The last middleware wraps the outermost layer.
 func ApplyProviderMiddleware(p agentcore.Provider, mws []ProviderMiddleware) agentcore.Provider {
 	for _, mw := range mws {
 		p = mw(p)

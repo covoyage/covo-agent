@@ -4,12 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/covoyage/covo-agent/internal/outputcapture"
+	"github.com/covoyage/covo-agent/internal/processgroup"
 )
 
 const (
@@ -23,15 +28,24 @@ const (
 	DefaultMaxToolCalls = 100
 )
 
-// ToolExecutor is a function that executes a tool by name with the given arguments.
+// ToolExecutor executes a tool by name and must honor context cancellation.
+// Go cannot forcibly stop a host callback that ignores its context.
 type ToolExecutor func(ctx context.Context, name string, args json.RawMessage) (any, error)
 
 // RunResult holds the outcome of a code execution.
 type RunResult struct {
-	Output   string `json:"output"`
-	ExitCode int    `json:"exit_code"`
-	Duration string `json:"duration"`
-	TimedOut bool   `json:"timed_out,omitempty"`
+	Output              string `json:"output"`
+	ExitCode            int    `json:"exit_code"`
+	Duration            string `json:"duration"`
+	TimedOut            bool   `json:"timed_out,omitempty"`
+	OutputBytes         int64  `json:"output_bytes"`
+	RetainedBytes       int    `json:"retained_bytes"`
+	OmittedBytes        int64  `json:"omitted_bytes"`
+	StdoutBytes         int64  `json:"stdout_bytes"`
+	StderrBytes         int64  `json:"stderr_bytes"`
+	Truncated           bool   `json:"truncated"`
+	OutputComplete      bool   `json:"output_complete"`
+	OutputDrainTimedOut bool   `json:"output_drain_timed_out"`
 }
 
 // Execute writes a Go program with SDK tool bindings to a temp directory,
@@ -41,7 +55,7 @@ type RunResult struct {
 //   - Child writes tool requests to stderr (JSON lines)
 //   - Child writes user output to stdout (fmt.Println etc.)
 //   - Parent reads requests from stderr pipe, writes responses to stdin
-//   - Parent captures stdout to a strings.Builder
+//   - Parent retains bounded prefixes/tails while continuing to drain both streams
 //
 // maxToolCalls bounds nested tool invocations; values <= 0 select
 // DefaultMaxToolCalls. Requests past the limit receive an error response
@@ -53,6 +67,7 @@ func Execute(ctx context.Context, tools []ToolInfo, userCode string, executor To
 	if maxToolCalls <= 0 {
 		maxToolCalls = DefaultMaxToolCalls
 	}
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -73,49 +88,84 @@ func Execute(ctx context.Context, tools []ToolInfo, userCode string, executor To
 
 	cmd := exec.CommandContext(ctx, "go", "run", ".")
 	cmd.Dir = dir
+	processgroup.Configure(cmd)
+	cmd.Cancel = func() error { return processgroup.Kill(cmd) }
 
-	// Stderr pipe: child writes tool requests here
-	stderrPipe, err := cmd.StderrPipe()
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	defer stdoutReader.Close()
+	defer stdoutWriter.Close()
+	stderrReader, stderrWriter, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
-
-	// Stdin pipe: parent writes tool responses here
+	defer stderrReader.Close()
+	defer stderrWriter.Close()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("stdin pipe: %w", err)
 	}
 
-	// Stdout: capture user output (fmt.Println etc.)
-	var out strings.Builder
-	cmd.Stdout = &out
+	defer stdin.Close()
+	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
+	out, diagnostics := outputcapture.New(maxOutputBytes), outputcapture.New(maxOutputBytes)
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start go run: %w", err)
 	}
 
-	// Read tool requests from stderr, handle IPC
-	stderrScanner := bufio.NewScanner(stderrPipe)
-	stderrScanner.Buffer(make([]byte, maxOutputBytes), maxOutputBytes)
-	stdinWriter := bufio.NewWriter(stdin)
-
-	ipcErr, stderrOutput := handleToolCalls(ctx, stderrScanner, stdinWriter, executor, maxToolCalls)
-	_ = ipcErr // non-nil only on scanner errors, not compilation errors
-
-	// Force-kill on timeout
-	if ctx.Err() == context.DeadlineExceeded {
-		_ = cmd.Process.Kill()
-		<-waitDone(cmd)
-		return &RunResult{
-			Output:   out.String(),
-			ExitCode: -1,
-			Duration: timeout.String(),
-			TimedOut: true,
-		}, nil
-	}
-
+	stdoutWriter.Close()
+	stderrWriter.Close()
+	toolCtx, stopTools := context.WithCancel(ctx)
+	defer stopTools()
+	type stderrOutcome struct{ pumpErr, drainErr error }
+	stdoutDone, stderrDone := make(chan error, 1), make(chan stderrOutcome, 1)
+	go func() { _, err := io.Copy(out, stdoutReader); stdoutDone <- err }()
+	go func() {
+		reader := bufio.NewReaderSize(stderrReader, 4096)
+		err := pumpToolCalls(toolCtx, reader, stdin, diagnostics, executor, maxToolCalls)
+		var drainErr error
+		if err != nil {
+			if !errors.Is(err, os.ErrClosed) {
+				cancel()
+			}
+			_, drainErr = io.Copy(diagnostics, reader)
+		}
+		stderrDone <- stderrOutcome{err, drainErr}
+	}()
 	waitErr := cmd.Wait()
-	_ = stdin.Close()
+	stopTools()
+	drainTimer := time.NewTimer(outputcapture.DrainTimeoutSeconds * time.Second)
+	defer drainTimer.Stop()
+	var stdoutErr, stderrErr, stderrDrainErr error
+	timedOutDrain := false
+	for stdoutDone != nil || stderrDone != nil {
+		select {
+		case stdoutErr = <-stdoutDone:
+			stdoutDone = nil
+		case outcome := <-stderrDone:
+			stderrErr, stderrDrainErr = outcome.pumpErr, outcome.drainErr
+			stderrDone = nil
+		case <-drainTimer.C:
+			timedOutDrain = true
+			stdoutReader.Close()
+			stderrReader.Close()
+		}
+	}
+	if timedOutDrain {
+		if errors.Is(stdoutErr, os.ErrClosed) {
+			stdoutErr = nil
+		}
+		if errors.Is(stderrErr, os.ErrClosed) {
+			stderrErr = nil
+		}
+		if errors.Is(stderrDrainErr, os.ErrClosed) {
+			stderrDrainErr = nil
+		}
+	}
+	stderrErr = errors.Join(stderrErr, stderrDrainErr)
 
 	exitCode := 0
 	if waitErr != nil {
@@ -126,88 +176,42 @@ func Execute(ctx context.Context, tools []ToolInfo, userCode string, executor To
 		}
 	}
 
-	stderr := strings.TrimSpace(stderrOutput)
-
+	stdout, stderr := out.Snapshot(maxOutputBytes), diagnostics.Snapshot(maxOutputBytes)
 	result := &RunResult{
-		Output:   strings.TrimSpace(out.String()),
-		ExitCode: exitCode,
-		Duration: time.Since(time.Now().Add(-timeout)).String(),
+		Output:        strings.TrimSpace(stdout.Text),
+		ExitCode:      exitCode,
+		Duration:      time.Since(started).String(),
+		TimedOut:      errors.Is(ctx.Err(), context.DeadlineExceeded),
+		OutputBytes:   stdout.TotalBytes + stderr.TotalBytes,
+		RetainedBytes: stdout.RetainedBytes + stderr.RetainedBytes,
+		OmittedBytes:  stdout.OmittedBytes + stderr.OmittedBytes,
+		StdoutBytes:   stdout.TotalBytes, StderrBytes: stderr.TotalBytes,
+		Truncated:           stdout.OmittedBytes+stderr.OmittedBytes > 0,
+		OutputComplete:      !timedOutDrain && stdoutErr == nil && stderrErr == nil,
+		OutputDrainTimedOut: timedOutDrain,
 	}
-	if stderr != "" {
-		result.Output += "\n--- stderr ---\n" + stderr
+	if stderr.Text != "" {
+		result.Output += "\n--- stderr ---\n" + strings.TrimSpace(stderr.Text)
 	}
 
-	// Compilation errors: go run exits non-zero with no stdout
-	if exitCode != 0 && out.Len() == 0 && stderr != "" {
-		return result, fmt.Errorf("compilation failed — fix the code and try again:\n%s\n\nGenerated code:\n%s", stderr, sdkCode)
+	if stdoutErr != nil || stderrErr != nil {
+		return result, fmt.Errorf("capture run_code output: %w", errors.Join(stdoutErr, stderrErr))
+	}
+	if result.TimedOut {
+		return result, nil
+	}
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			return result, fmt.Errorf("wait for run_code: %w", waitErr)
+		}
+		if stdout.TotalBytes == 0 && stderr.TotalBytes > 0 {
+			return result, fmt.Errorf("compilation failed — fix the code and try again:\n%s", stderr.Text)
+		}
 	}
 
 	return result, nil
-}
-
-// handleToolCalls reads tool call requests from the child's stderr,
-// executes them via the executor, and writes responses to the child's stdin.
-// maxToolCalls caps how many requests are executed; excess requests get an
-// error response so the child can exit gracefully.
-// Returns any error and accumulated non-JSON stderr output.
-func handleToolCalls(ctx context.Context, scanner *bufio.Scanner, writer *bufio.Writer, executor ToolExecutor, maxToolCalls int) (error, string) {
-	var stderrLines []string
-	callCount := 0
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-
-		var req ToolCallRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			// Not a JSON tool request — accumulate as stderr (compiler errors, etc.)
-			stderrLines = append(stderrLines, string(line))
-			continue
-		}
-
-		if callCount >= maxToolCalls {
-			// Over budget: answer with an error instead of executing so the
-			// child sees a tool failure it can handle, not a silent stall.
-			respBytes, _ := json.Marshal(ToolCallResponse{
-				Error: fmt.Sprintf("tool call limit exceeded (%d); terminate the program", maxToolCalls),
-			})
-			writeResponse(writer, respBytes)
-			continue
-		}
-		callCount++
-
-		result, execErr := executor(ctx, req.Tool, req.Args)
-
-		var resp ToolCallResponse
-		if execErr != nil {
-			resp.Error = execErr.Error()
-		} else {
-			b, err := json.Marshal(result)
-			if err != nil {
-				resp.Error = fmt.Sprintf("marshal result: %v", err)
-			} else {
-				resp.Result = json.RawMessage(b)
-			}
-		}
-
-		respBytes, _ := json.Marshal(resp)
-		writeResponse(writer, respBytes)
-	}
-	return scanner.Err(), strings.Join(stderrLines, "\n")
-}
-
-func writeResponse(writer *bufio.Writer, data []byte) {
-	writer.Write(data)
-	writer.WriteByte('\n')
-	writer.Flush()
-}
-
-func waitDone(cmd *exec.Cmd) <-chan struct{} {
-	ch := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(ch)
-	}()
-	return ch
 }

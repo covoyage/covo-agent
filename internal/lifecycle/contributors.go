@@ -48,14 +48,14 @@ func (e Event) String() string {
 
 // Context provides context to lifecycle hooks.
 type HookContext struct {
-	Ctx         context.Context
-	Turn        int
-	ToolName    string
-	ToolInput   string
-	ToolResult  string
-	Error       error
-	SessionID   string
-	Extra       map[string]any
+	Ctx        context.Context
+	Turn       int
+	ToolName   string
+	ToolInput  string
+	ToolResult string
+	Error      error
+	SessionID  string
+	Extra      map[string]any
 }
 
 // Contributor is a lifecycle hook contributor.
@@ -84,6 +84,7 @@ func (c *ContributorFunc) OnEvent(event Event, hctx *HookContext) {
 type Registry struct {
 	mu           sync.RWMutex
 	contributors []Contributor
+	observers    []Observer
 }
 
 // NewRegistry creates an empty registry.
@@ -213,11 +214,11 @@ func (l *LoggingContributor) OnEvent(event Event, hctx *HookContext) {
 
 // MetricsContributor collects simple metrics about lifecycle events.
 type MetricsContributor struct {
-	mu             sync.Mutex
-	turnCount      int
-	toolCallCount  int
-	errorCount     int
-	sessionCount   int
+	mu            sync.Mutex
+	turnCount     int
+	toolCallCount int
+	errorCount    int
+	sessionCount  int
 }
 
 // NewMetricsContributor creates a metrics collector.

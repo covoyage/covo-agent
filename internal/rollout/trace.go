@@ -13,11 +13,25 @@ import (
 // edges that capture sequencing, auxiliary-work association, and parent/child
 // subagent linkage.
 type TraceGraph struct {
-	Version  int           `json:"version"`
-	Rollouts []RolloutRef  `json:"rollouts"`
-	Nodes    []TraceNode   `json:"nodes"`
-	Edges    []TraceEdge   `json:"edges"`
-	Stats    TraceStats    `json:"stats"`
+	Version     int                `json:"version"`
+	Rollouts    []RolloutRef       `json:"rollouts"`
+	Nodes       []TraceNode        `json:"nodes"`
+	Edges       []TraceEdge        `json:"edges"`
+	Stats       TraceStats         `json:"stats"`
+	Histories   []TraceHistory     `json:"histories,omitempty"`
+	MCPEvidence []TraceMCPEvidence `json:"mcp_evidence,omitempty"`
+}
+
+type TraceMCPEvidence struct {
+	RolloutID string        `json:"rollout_id"`
+	Events    []MCPEvidence `json:"events"`
+}
+
+// TraceHistory preserves observed revisions separately from inference nodes.
+type TraceHistory struct {
+	RolloutID string            `json:"rollout_id"`
+	Source    string            `json:"source"`
+	Revisions []HistoryRevision `json:"revisions"`
 }
 
 // RolloutRef summarises a rollout that participated in the reduction.
@@ -109,6 +123,12 @@ func ReduceTrace(rollouts []*Rollout) *TraceGraph {
 	// Pass 1: register rollout metadata, per-rollout turn tables, and an
 	// anchor node for every rollout. Anchors give spawn edges a stable From.
 	for _, r := range sorted {
+		if len(r.MCPEvidence) > 0 {
+			g.MCPEvidence = append(g.MCPEvidence, TraceMCPEvidence{RolloutID: r.ID, Events: r.MCPEvidence})
+		}
+		if len(r.History) > 0 {
+			g.Histories = append(g.Histories, TraceHistory{RolloutID: r.ID, Source: "observed_state_not_disk_verified", Revisions: r.History})
+		}
 		g.Rollouts = append(g.Rollouts, RolloutRef{
 			ID:        r.ID,
 			SessionID: r.SessionID,

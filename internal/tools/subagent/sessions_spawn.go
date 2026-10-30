@@ -13,8 +13,9 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 )
 
-// SpawnCompleteFunc is called when a background child finishes.
-type SpawnCompleteFunc func(childID, task, output string, err error)
+// SpawnCompleteFunc is called when a background child finishes. Its context
+// retains the captured parent origin, even when the child timed out.
+type SpawnCompleteFunc func(ctx context.Context, childID, task, output string, err error)
 
 // SpawnRunner is the function signature for running a spawned session.
 type SpawnRunner func(ctx context.Context, task string, toolsetNames []string, maxTurns int) (string, error)
@@ -368,7 +369,7 @@ func BuildSessionsSpawnTool(runner SpawnRunner, subagentRunner *SubagentRunner, 
 							panicErr := fmt.Errorf("subagent panicked: %v", r)
 							registry.CompleteWithError(id, panicErr)
 							if onComplete != nil {
-								onComplete(id, params.Task, "", panicErr)
+								onComplete(runCtx, id, params.Task, "", panicErr)
 							}
 						}
 					}()
@@ -380,7 +381,7 @@ func BuildSessionsSpawnTool(runner SpawnRunner, subagentRunner *SubagentRunner, 
 					}
 					observeAgent(AgentObservation{ID: id, Role: params.Role, Task: params.Task, Skills: RoleSkillNamesForTask(params.Role, params.Task), Status: status, Error: errText})
 					if onComplete != nil {
-						onComplete(id, params.Task, output, err)
+						onComplete(runCtx, id, params.Task, output, err)
 					}
 				}, nil)
 				return applyPersonaWarnings(map[string]any{

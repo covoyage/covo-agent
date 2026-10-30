@@ -84,81 +84,84 @@ func ReadStdinLine(ctx context.Context) (string, error) {
 }
 
 type CovoAgent struct {
-	core                    *agentcore.Agent
-	cfg                     agentcore.Config
-	baseCfg                 CovoAgentConfig // original config for rebuild
-	mode                    AgentMode
-	homeDir                 string
-	memory                  *evolution.MemorySystem
-	skillMgr                *evolution.SkillManager
-	bundleMgr               *evolution.BundleManager
-	skillUsage              *evolution.SkillUsageTracker
-	loadedSkills            []skill.Skill
-	skillDiags              []skill.Diagnostic
-	workshopStore           *evolution.WorkshopStore
-	curator                 *evolution.Curator
-	curatorCancel           context.CancelFunc
-	personaMgr              *evolution.PersonaManager
-	backgroundReviewer      *BackgroundReviewer
-	promptBuilder           *PromptBuilder
-	sessionMgr              *session.Manager
-	subagentViews           *SubagentViewRegistry
-	agentTools              *agenttools.Extension
-	toolsetFilter           *toolset.ToolsetFilter
-	providerName            string
-	model                   string
-	credentialPool          *CredentialPool
-	rateLimitState          *RateLimitState
-	toolGuardrail           *ToolGuardrail
-	threatWarnings          []string // internal, never surfaced to user
-	thinkScrubber           *StreamingThinkScrubber
-	shellHooks              *ShellHookManager
-	snapshotMgr             *SnapshotManager
-	readTracker             *ReadTracker
-	workDir                 string
-	fsOps                   *swappableFS
-	trajectory              *TrajectoryRecorder
-	costTracker             *CostTracker
-	approvalSystem          *approval.System
-	pendingPattern          string // key/description of last pending approval, read by TUI
-	titleGenerated          bool
-	permissionChecker       func(ctx context.Context, toolName string, args []byte) bool
-	preEditDiffChecker      func(ctx context.Context, toolName, filePath, diffText string) bool
-	lspManager              *lsp.Manager
-	sandbox                 sandbox.Sandbox
-	gitWorktree             *GitWorktree
-	failureTracker          *FailureTracker
-	goalStore               *goal.Store         // persisted thread goals (survive compaction)
-	goalAccounting          *goal.Accounting    // per-turn token/time tracking against goals
-	goalSteering            *goal.Steering      // steering item injection
-	goalHook                *goalAccountingHook // lifecycle hook wired to agent
-	repoMap                 *repomap.RepoMap
-	lastRepoMapInjected     string
-	sessionSuspendFn        func(key, reason string, ttl time.Duration)
-	readOnlyMgr             *ReadOnlyManager
-	standingOrders          *toolsstandingorders.StandingOrdersStore
-	dreamingEngine          *evolution.DreamingEngine
-	dreamingCancel          context.CancelFunc
-	workspaceOnly           bool // when true, file tools restricted to workspace directory
-	extraWorkspaceRoots     []string
-	auxClient               *AuxiliaryClient
-	compressionSwitch       *compression.CompressionProviderSwitch
-	doomloopDetector        *doomloop.Detector
-	doomloopTurn            int         // current turn counter for doom loop tracking
-	doomloopDetected        atomic.Bool // whether a doom loop was detected this turn
-	doomloopBudgetExhausted bool        // when true, all tool calls are blocked
-	hunkTracker             *hunk.Tracker
-	rolloutRecorder         *rollout.Recorder
-	rolloutStore            *rollout.Store
-	surface                 PresentationSurface
-	lease                   SessionLease
-	commands                *CommandQueue
+	core                     *agentcore.Agent
+	cfg                      agentcore.Config
+	baseCfg                  CovoAgentConfig // original config for rebuild
+	mode                     AgentMode
+	homeDir                  string
+	memory                   *evolution.MemorySystem
+	skillMgr                 *evolution.SkillManager
+	bundleMgr                *evolution.BundleManager
+	skillUsage               *evolution.SkillUsageTracker
+	loadedSkills             []skill.Skill
+	skillDiags               []skill.Diagnostic
+	workshopStore            *evolution.WorkshopStore
+	curator                  *evolution.Curator
+	curatorCancel            context.CancelFunc
+	personaMgr               *evolution.PersonaManager
+	backgroundReviewer       *BackgroundReviewer
+	promptBuilder            *PromptBuilder
+	sessionMgr               *session.Manager
+	subagentViews            *SubagentViewRegistry
+	agentTools               *agenttools.Extension
+	toolsetFilter            *toolset.ToolsetFilter
+	providerName             string
+	model                    string
+	credentialPool           *CredentialPool
+	rateLimitState           *RateLimitState
+	toolGuardrail            *ToolGuardrail
+	threatWarnings           []string // internal, never surfaced to user
+	thinkScrubber            *StreamingThinkScrubber
+	shellHooks               *ShellHookManager
+	snapshotMgr              *SnapshotManager
+	readTracker              *ReadTracker
+	workDir                  string
+	fsOps                    *swappableFS
+	trajectory               *TrajectoryRecorder
+	costTracker              *CostTracker
+	approvalSystem           *approval.System
+	pendingPattern           string // key/description of last pending approval, read by TUI
+	titleGenerated           bool
+	permissionChecker        func(ctx context.Context, toolName string, args []byte) bool
+	humanCheckpointRequester approval.HumanCheckpointRequester
+	preEditDiffChecker       func(ctx context.Context, toolName, filePath, diffText string) bool
+	lspManager               *lsp.Manager
+	sandbox                  sandbox.Sandbox
+	gitWorktree              *GitWorktree
+	failureTracker           *FailureTracker
+	goalStore                *goal.Store         // persisted thread goals (survive compaction)
+	goalAccounting           *goal.Accounting    // per-turn token/time tracking against goals
+	goalSteering             *goal.Steering      // steering item injection
+	goalHook                 *goalAccountingHook // lifecycle hook wired to agent
+	repoMap                  *repomap.RepoMap
+	lastRepoMapInjected      string
+	sessionSuspendFn         func(key, reason string, ttl time.Duration)
+	readOnlyMgr              *ReadOnlyManager
+	standingOrders           *toolsstandingorders.StandingOrdersStore
+	dreamingEngine           *evolution.DreamingEngine
+	dreamingCancel           context.CancelFunc
+	workspaceOnly            bool // when true, file tools restricted to workspace directory
+	extraWorkspaceRoots      []string
+	auxClient                *AuxiliaryClient
+	compressionSwitch        *compression.CompressionProviderSwitch
+	doomloopDetector         *doomloop.Detector
+	doomloopTurn             int         // current turn counter for doom loop tracking
+	doomloopDetected         atomic.Bool // whether a doom loop was detected this turn
+	doomloopBudgetExhausted  bool        // when true, all tool calls are blocked
+	hunkTracker              *hunk.Tracker
+	rolloutRecorder          *rollout.Recorder
+	rolloutStore             *rollout.Store
+	requestObserver          *requestObserver
+	surface                  PresentationSurface
+	lease                    SessionLease
+	commands                 *CommandQueue
 
 	// ExecutionPhase (Plan/Act) — orthogonal to AgentMode. In Plan mode,
 	// mutating tools are blocked by planModeGateBeforeHook and filtered
 	// from the LLM's tool list by the toolset filter.
 	executionPhase ExecutionPhase
 	phaseMu        sync.RWMutex
+	phaseVersion   uint64
 }
 
 type CovoAgentConfig struct {
@@ -178,10 +181,10 @@ type CovoAgentConfig struct {
 	LifecycleHooks   []agentcore.LifecycleHook
 	GitWorktree      *GitWorktree
 	SpawnRunner      toolssubagent.SpawnRunner
-	// SpawnNotifyFunc is invoked when a background subagent spawned by this
-	// agent completes (success or failure). Interactive sessions use it to
-	// wake the parent conversation (steer mid-run / start a turn); nil keeps
-	// the inbox-only behavior.
+	// SpawnNotifyFunc runs after a background child's durable delivery attempt.
+	// Its context pins parent/session/wake scope and the saved message ID.
+	// Interactive sessions validate admission before steering or waking; nil
+	// keeps inbox-only delivery.
 	SpawnNotifyFunc     toolssubagent.SpawnCompleteFunc
 	MemoryProviderName  string
 	ProviderMiddlewares []ProviderMiddleware
@@ -601,11 +604,8 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	if envBool("COVO_ROLLOUT", false) {
 		rolloutSt, err = rollout.NewStore(cfg.HomeDir)
 		if err != nil {
-			// Non-fatal: rollout tracing degrades gracefully without persistence.
-			if cfg.Logger != nil {
-				cfg.Logger.Warn("rollout store init failed, tracing will be in-memory only", "error", err)
-			}
-			rolloutSt = nil
+			sessionMgr.Close()
+			return nil, fmt.Errorf("initialize rollout persistence: %w", err)
 		}
 	}
 
@@ -764,7 +764,9 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				if cr := child.RolloutRecorder(); cr != nil {
 					childRolloutID = cr.ID()
 				}
-				parentRecorder.RecordSubagentEvent(rollout.SubagentEdgeSpawn, childRolloutID, childSession, task)
+				if err := parentRecorder.RecordSubagentEvent(rollout.SubagentEdgeSpawn, childRolloutID, childSession, task); err != nil {
+					return "", err
+				}
 			}
 			defer func() {
 				if parentRecorder != nil {
@@ -778,7 +780,9 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 						kind = rollout.SubagentEdgeTimeout
 						msg = err.Error()
 					}
-					parentRecorder.RecordSubagentEvent(kind, childRolloutID, child.SessionManager().CurrentID(), msg)
+					if recordErr := parentRecorder.RecordSubagentEvent(kind, childRolloutID, child.SessionManager().CurrentID(), msg); recordErr != nil {
+						slog.Error("record subagent result in rollout", "error", recordErr)
+					}
 				}
 			}()
 
@@ -827,7 +831,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				}
 			}()
 			childCtx = toolssubagent.WithSubagentRole(childCtx, childRole)
-			subagentResult, err = child.core.Run(childCtx, task)
+			subagentResult, err = child.runObservedCore(childCtx, task)
 			if err != nil {
 				// A manual interrupt cancels the child context — report the
 				// view status as interrupted, not failed.
@@ -1086,6 +1090,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	// configured providers/models when available, falling back to the main
 	// provider otherwise.
 	ca.auxClient = NewAuxiliaryClient(ca.compressionSwitch, cfg.Model, cfg.Auxiliary, cfg.AuxiliaryProviderBuilder, cfg.Logger)
+	ca.auxClient.setRequestObserver(ca.requestObserver)
 	ca.agentTools.SetImageAnalyzer(ca.auxClient.DescribeImage)
 
 	// Route auxiliary LLM calls (title/review/judge and calls to dedicated
@@ -1169,6 +1174,13 @@ func (ca *CovoAgent) invokeForReview(ctx context.Context, systemPrompt, userProm
 // and Rebuild to ensure the provider chain is consistent after a rebuild.
 func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
 	var mws []ProviderMiddleware
+	if ca.requestObserver == nil {
+		ca.requestObserver = newRequestObserver(lifecycle.Global(), cfg.Logger, cfg.ProviderName, ca.sessionMgr.CurrentID)
+	}
+	ca.requestObserver.configure(cfg.ProviderName)
+	// ApplyProviderMiddleware wraps later entries outside earlier ones. Observe
+	// at the innermost boundary so recovery retries emit separate attempts.
+	mws = append(mws, ca.requestObserver.wrap)
 	// Outermost: trace every LLM call that bypasses agentcore's own model span
 	// (context compression, titles, review, guardrails, aux providers). Skips
 	// when a model span already exists, so agent turns are never double-traced.
@@ -1209,6 +1221,7 @@ func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
 			CWD:       cfg.WorkingDir,
 			Logger:    cfg.Logger,
 			ParentID:  cfg.ParentRolloutID,
+			Store:     ca.rolloutStore,
 		})
 		ca.rolloutRecorder.SetInner(cfg.Provider)
 		cfg.Provider = ca.rolloutRecorder
@@ -1500,6 +1513,9 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 	})
 
 	lifecycleHooks := []agentcore.LifecycleHook{
+		// After callbacks run in reverse: observe state after all mutating hooks.
+		&acceptedHistoryHook{ca: ca},
+		ca.requestObserver,
 		newLifecycleContributorBridge(ca, lifecycle.Global()),
 		newGuardrailLifecycleHook(ca),
 	}
@@ -1566,6 +1582,8 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 	}
 
 	lifecycleHooks = append(lifecycleHooks, toolsetFilter)
+	lifecycleHooks = append(lifecycleHooks, &externalContextPolicyHook{ca: ca})
+	lifecycleHooks = append(lifecycleHooks, &automaticInboxHook{ca: ca})
 
 	return agentcore.Config{
 		ModelConfig: agentcore.ModelConfig{
@@ -1619,6 +1637,7 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 				ca.doomloopAfterHook(),
 			},
 			Middleware: []agentcore.Middleware{
+				rollout.ToolEvidenceMiddleware(ca.rolloutRecorder),
 				ca.rateLimitToolMiddleware(),
 				agentcore.TimeoutMiddleware(120 * time.Second),
 			},
@@ -1745,6 +1764,18 @@ func (ca *CovoAgent) Close() {
 	if ca.core != nil {
 		ca.core.Close()
 	}
+	if ca.rolloutRecorder != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := ca.rolloutRecorder.Flush(ctx); err != nil {
+			slog.Error("rollout remains unpersisted at agent close", "error", err)
+		}
+		cancel()
+	}
+	if ca.rolloutStore != nil {
+		if err := ca.rolloutStore.Close(); err != nil {
+			slog.Error("close rollout store", "error", err)
+		}
+	}
 	if ca.sessionMgr != nil {
 		ca.sessionMgr.Close()
 	}
@@ -1758,6 +1789,21 @@ func (ca *CovoAgent) Close() {
 }
 
 func (ca *CovoAgent) Run(ctx context.Context, input string) (result string, err error) {
+	if ca.rolloutRecorder != nil {
+		if err := ca.rolloutRecorder.Err(); err != nil {
+			flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			flushErr := ca.rolloutRecorder.Flush(flushCtx)
+			cancel()
+			if flushErr != nil {
+				return "", flushErr
+			}
+		}
+		defer func() {
+			if recordErr := ca.rolloutRecorder.Err(); recordErr != nil {
+				err = errors.Join(err, recordErr)
+			}
+		}()
+	}
 	// Observability root span: carries the session id so model/tool spans nest
 	// under one trace per run and Langfuse can group by session. No-op when
 	// telemetry is disabled.
@@ -1773,10 +1819,6 @@ func (ca *CovoAgent) Run(ctx context.Context, input string) (result string, err 
 				)
 			}
 		}
-	}
-
-	if ca.trajectory != nil {
-		ca.trajectory.RecordUser(RedactSensitiveTextForce(input))
 	}
 
 	// Recover from panics to prevent stack traces from corrupting the TUI.
@@ -1820,7 +1862,7 @@ func (ca *CovoAgent) Run(ctx context.Context, input string) (result string, err 
 	}
 
 	result, err = ca.runQueued(ctx, ModePrompt, input, func(ctx context.Context, input string) (string, error) {
-		return ca.core.Run(ctx, input)
+		return ca.runObservedCore(ctx, input)
 	})
 
 	if ca.trajectory != nil {
@@ -1848,6 +1890,21 @@ func (ca *CovoAgent) RunDirect(ctx context.Context, input string) (string, error
 // caller wants a dedicated observability session, e.g. "bg-<task>"). When
 // sessionID is empty it falls back to the agent's current session manager id.
 func (ca *CovoAgent) RunDirectWithSession(ctx context.Context, input, sessionID string) (result string, err error) {
+	if ca.rolloutRecorder != nil {
+		if err := ca.rolloutRecorder.Err(); err != nil {
+			flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			flushErr := ca.rolloutRecorder.Flush(flushCtx)
+			cancel()
+			if flushErr != nil {
+				return "", flushErr
+			}
+		}
+		defer func() {
+			if recordErr := ca.rolloutRecorder.Err(); recordErr != nil {
+				err = errors.Join(err, recordErr)
+			}
+		}()
+	}
 	if tracer := telemetry.AgentTracer(); tracer != nil {
 		var span agentcore.Span
 		ctx, span, _ = agentcore.StartComponentRun(ctx, tracer, "covo_agent", "run")
@@ -1880,7 +1937,7 @@ func (ca *CovoAgent) RunDirectWithSession(ctx context.Context, input, sessionID 
 	}
 
 	return ca.runQueued(ctx, ModePrompt, input, func(ctx context.Context, input string) (string, error) {
-		return ca.Core().Run(ctx, input)
+		return ca.runObservedCore(ctx, input)
 	})
 }
 
@@ -1963,6 +2020,14 @@ func (ca *CovoAgent) AuxClient() *AuxiliaryClient {
 }
 
 func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, providerName, model, workingDir, homeDir string) error {
+	if ca.rolloutRecorder != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := ca.rolloutRecorder.Flush(ctx)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
 	ca.mode = mode
 	ca.providerName = providerName
 	ca.model = model
@@ -1971,7 +2036,13 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 	// Preserve existing lifecycle hooks from previous config
 	var existingHooks []agentcore.LifecycleHook
 	if chain, ok := ca.cfg.Lifecycle.(agentcore.LifecycleChain); ok && len(chain) > 1 {
-		existingHooks = append(existingHooks, chain[1:]...)
+		for _, hook := range chain[1:] {
+			switch hook.(type) {
+			case *rollout.Hook, *requestObserver, *lifecycleContributorBridge, *automaticInboxHook, *acceptedHistoryHook, *externalContextPolicyHook:
+			default:
+				existingHooks = append(existingHooks, hook)
+			}
+		}
 	}
 
 	cfg := ca.baseCfg

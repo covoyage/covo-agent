@@ -54,8 +54,9 @@ type AuxiliaryProviderBuilder func(providerType, baseURL, apiKey string) (agentc
 
 // resolvedModel holds a ready-to-use provider+model pair.
 type resolvedModel struct {
-	provider agentcore.Provider
-	model    string
+	provider     agentcore.Provider
+	model        string
+	providerName string
 }
 
 // AuxiliaryClient routes auxiliary LLM calls (title generation, background
@@ -184,8 +185,9 @@ func (ac *AuxiliaryClient) resolveTask(task AuxiliaryTask, cfg *AuxiliaryModelCo
 	}
 
 	ac.resolved[task] = &resolvedModel{
-		provider: provider,
-		model:    model,
+		provider:     provider,
+		model:        model,
+		providerName: providerType,
 	}
 	if ac.logger != nil {
 		ac.logger.Info("auxiliary task configured with dedicated provider",
@@ -364,6 +366,19 @@ func (ac *AuxiliaryClient) SetRolloutRecorder(r *rollout.Recorder) {
 	ac.mu.Lock()
 	defer ac.mu.Unlock()
 	ac.rolloutRecorder = r
+}
+
+func (ac *AuxiliaryClient) setRequestObserver(observer *requestObserver) {
+	if observer == nil {
+		return
+	}
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	for _, resolved := range ac.resolved {
+		if resolved != nil && resolved.provider != ac.mainProvider {
+			resolved.provider = &observedProvider{inner: resolved.provider, observer: observer, provider: resolved.providerName}
+		}
+	}
 }
 
 // record routes an auxiliary call through the rollout recorder (when enabled)

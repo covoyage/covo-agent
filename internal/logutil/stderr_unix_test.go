@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,5 +165,48 @@ func TestRedirectDescriptorRetainedWriterDoesNotBlockRestore(t *testing.T) {
 	output, err := io.ReadAll(reader)
 	if err != nil || string(output) != "restored" {
 		t.Fatalf("stderr not restored: %q err=%v", output, err)
+	}
+}
+
+type dropFirstStderrWriter struct {
+	dropped chan struct{}
+	data    bytes.Buffer
+	once    sync.Once
+}
+
+func (w *dropFirstStderrWriter) Write(p []byte) (int, error) {
+	first := false
+	w.once.Do(func() { first = true; close(w.dropped) })
+	if first {
+		return 0, ErrLogDropped
+	}
+	return w.data.Write(p)
+}
+
+func TestRedirectDescriptorContinuesAfterQueueDrop(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	log := &dropFirstStderrWriter{dropped: make(chan struct{})}
+	restore, err := redirectDescriptor(int(writer.Fd()), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore()
+	if _, err := writer.WriteString("dropped"); err != nil {
+		t.Fatal(err)
+	}
+	<-log.dropped
+	if _, err := writer.WriteString("retained"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	if log.data.String() != "retained" {
+		t.Fatal("queue drop permanently disabled native stderr logging")
 	}
 }

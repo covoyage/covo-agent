@@ -14,8 +14,9 @@ import (
 type RuleAction string
 
 const (
-	RuleAllow RuleAction = "allow"
-	RuleDeny  RuleAction = "deny"
+	RuleAllow      RuleAction = "allow"
+	RuleDeny       RuleAction = "deny"
+	RulePromptUser RuleAction = "prompt-user"
 )
 
 type rule struct {
@@ -29,10 +30,11 @@ type PolicyEngine struct {
 }
 
 type policyFile struct {
-	Allow []string        `yaml:"allow,omitempty"`
-	Deny  []string        `yaml:"deny,omitempty"`
-	Tools *toolPolicyFile `yaml:"tools,omitempty"`
-	Paths *pathPolicyFile `yaml:"paths,omitempty"`
+	Allow      []string        `yaml:"allow,omitempty"`
+	Deny       []string        `yaml:"deny,omitempty"`
+	PromptUser []string        `yaml:"prompt_user,omitempty"` // literal command prefixes, not path globs
+	Tools      *toolPolicyFile `yaml:"tools,omitempty"`
+	Paths      *pathPolicyFile `yaml:"paths,omitempty"`
 }
 
 // toolPolicyFile defines tool-level allow/deny rules using group aliases.
@@ -74,6 +76,11 @@ func readPolicySnapshot(path string) (*policySnapshot, error) {
 		return nil, err
 	}
 	snapshot := &policySnapshot{commands: &PolicyEngine{}, paths: compilePathRules(file.Paths)}
+	checkpoints, err := compilePromptUserRules(file.PromptUser)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.commands.rules = append(snapshot.commands.rules, checkpoints...)
 	for _, pattern := range file.Allow {
 		snapshot.commands.rules = append(snapshot.commands.rules, rule{action: RuleAllow, pattern: pattern})
 	}
@@ -157,6 +164,11 @@ func LoadPolicy(path string) error {
 		return fmt.Errorf("parse policy: %w", err)
 	}
 	var rules []rule
+	checkpoints, err := compilePromptUserRules(pf.PromptUser)
+	if err != nil {
+		return err
+	}
+	rules = append(rules, checkpoints...)
 	for _, p := range pf.Allow {
 		rules = append(rules, rule{action: RuleAllow, pattern: p})
 	}
@@ -231,11 +243,16 @@ func (pe *PolicyEngine) check(command string) (RuleAction, string, bool) {
 		return "", "", false
 	}
 	cmd := strings.TrimSpace(command)
-	// Deny takes precedence: scan all deny rules first, then allow rules.
+	// Deny takes precedence, then fresh checkpoints, then ordinary allows.
 	// This ensures that a command matching both an allow and a deny pattern
 	// is always denied.
 	for _, r := range pe.rules {
 		if r.action == RuleDeny && matchPolicy(cmd, r.pattern) {
+			return r.action, r.pattern, true
+		}
+	}
+	for _, r := range pe.rules {
+		if r.action == RulePromptUser && strings.HasPrefix(cmd, r.pattern) {
 			return r.action, r.pattern, true
 		}
 	}
@@ -292,6 +309,8 @@ func (s *System) CheckPolicy(command string) *Decision {
 		return nil
 	}
 	switch action {
+	case RulePromptUser:
+		return &Decision{RequiresHuman: true, Description: pattern, Message: "fresh one-time human checkpoint required by policy: " + pattern}
 	case RuleDeny:
 		s.logger.Warn("approval: policy denied", "pattern", pattern, "command_preview", truncate(command, 200))
 		return &Decision{
@@ -299,6 +318,7 @@ func (s *System) CheckPolicy(command string) *Decision {
 			Description: fmt.Sprintf("BLOCKED by policy rule: %s %s", action, pattern),
 			Message:     fmt.Sprintf("BLOCKED by policy rule: %s %s", action, pattern),
 		}
+
 	case RuleAllow:
 		s.logger.Debug("approval: policy allowed", "pattern", pattern, "command_preview", truncate(command, 200))
 		return &Decision{
@@ -308,13 +328,23 @@ func (s *System) CheckPolicy(command string) *Decision {
 	return nil
 }
 
-// CheckToolPolicy evaluates a tool-level policy for the given tool name.
-// It resolves the tool name against group aliases (e.g. "edit" covers
-// edit_block, write_file, apply_patch, etc.) and returns a Decision if a
-// deny or allow rule matches. Returns nil if no tool-level policy is
-// configured or the tool doesn't match any rule.
-//
-// Deny takes precedence over allow — if a tool is in both lists, it's denied.
+func compilePromptUserRules(patterns []string) ([]rule, error) {
+	var rules []rule
+	for _, pattern := range patterns {
+		if strings.ContainsAny(pattern, "*?[]\x00\r\n") {
+			return nil, fmt.Errorf("prompt_user requires a single-line literal command prefix, not a glob: %q", pattern)
+		}
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			return nil, fmt.Errorf("prompt_user command prefix must not be empty")
+		}
+		rules = append(rules, rule{action: RulePromptUser, pattern: pattern})
+	}
+	return rules, nil
+}
+
+// CheckToolPolicy evaluates deny/allow rules after group expansion.
+// Deny wins if a tool occurs in both lists.
 func (s *System) CheckToolPolicy(toolName string) *Decision {
 	if !cli.IsEnabled("exec-policy") {
 		return nil

@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -24,6 +26,7 @@ type AgentRuntime struct {
 	agent   atomic.Pointer[agent.CovoAgent]
 	prepare func(*agent.CovoAgent)
 	hooks   []func(AgentReplacement)
+	closed  bool
 }
 
 func NewAgentRuntime(factory *AgentFactory, initial *agent.CovoAgent) *AgentRuntime {
@@ -61,9 +64,17 @@ func (runtime *AgentRuntime) OnReplace(hook func(AgentReplacement)) {
 // current core snapshot is restored into the replacement before publication.
 func (runtime *AgentRuntime) Replace(request AgentRequest, preserveState bool) (AgentReplacement, error) {
 	runtime.mu.Lock()
+	if runtime.closed {
+		runtime.mu.Unlock()
+		return AgentReplacement{}, fmt.Errorf("agent runtime is closed")
+	}
 
 	var snapshot *agentcore.StateSnapshot
+	var sessionID string
 	if preserveState {
+		if current := runtime.agent.Load(); current != nil {
+			sessionID = current.SessionManager().CurrentID()
+		}
 		if current := runtime.core.Load(); current != nil {
 			captured := current.State().Snapshot()
 			snapshot = &captured
@@ -74,6 +85,14 @@ func (runtime *AgentRuntime) Replace(request AgentRequest, preserveState bool) (
 	if err != nil {
 		runtime.mu.Unlock()
 		return AgentReplacement{}, err
+	}
+	if sessionID != "" {
+		if err := replacement.SessionManager().EnsureSessionRow(context.Background(), sessionID, ""); err != nil {
+			replacement.Close()
+			runtime.mu.Unlock()
+			return AgentReplacement{}, fmt.Errorf("preserve replacement session: %w", err)
+		}
+		replacement.SessionManager().SetCurrentSessionID(sessionID)
 	}
 	if runtime.prepare != nil {
 		runtime.prepare(replacement)
@@ -101,6 +120,7 @@ func (runtime *AgentRuntime) Replace(request AgentRequest, preserveState bool) (
 func (runtime *AgentRuntime) Close() {
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
+	runtime.closed = true
 	runtime.core.Store(nil)
 	if current := runtime.agent.Swap(nil); current != nil {
 		current.Close()

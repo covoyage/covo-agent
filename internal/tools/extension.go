@@ -118,9 +118,8 @@ type ExtensionConfig struct {
 	HomeDir string
 	// SpawnRunner is the function used to run spawned child sessions.
 	SpawnRunner toolssubagent.SpawnRunner
-	// SpawnNotifyFunc is invoked when a background subagent completes
-	// (success or failure), in addition to the inbox delivery. Interactive
-	// sessions use it to wake the parent conversation; nil is valid.
+	// SpawnNotifyFunc follows durable inbox delivery. Context carries the
+	// captured parent and saved message ID (zero on failure); nil is valid.
 	SpawnNotifyFunc toolssubagent.SpawnCompleteFunc
 	// HandoffCallback is the function used to block on user input for human_handoff.
 	HandoffCallback HandoffCallback
@@ -388,22 +387,11 @@ func (e *Extension) SetImageAnalyzer(fn toolsmedia.ImageAnalyzer) {}
 // auto-drain on turn start). May be nil if construction failed.
 func (e *Extension) InboxStore() *inbox.Store { return e.inboxStore }
 
-func (e *Extension) onSpawnComplete(childID, task, output string, err error) {
-	// Wake the parent conversation first (interactive sessions steer or start
-	// a turn); the inbox delivery below is the persistent fallback that any
-	// later run drains.
-	if e.spawnNotify != nil {
-		e.spawnNotify(childID, task, output, err)
-	}
-	if e.inboxStore == nil {
-		return
-	}
-	parent := ""
-	if e.sessionIDFn != nil {
-		parent = e.sessionIDFn()
-	}
-	if parent == "" {
-		return
+func (e *Extension) onSpawnComplete(ctx context.Context, childID, task, output string, err error) {
+	origin, captured := toolssubagent.SpawnOriginFromContext(ctx)
+	origin.MessageID = 0
+	if !captured && e.sessionIDFn != nil {
+		origin.SessionID = e.sessionIDFn()
 	}
 	status := "completed"
 	body := output
@@ -419,7 +407,19 @@ func (e *Extension) onSpawnComplete(childID, task, output string, err error) {
 		body = string(runes[:4000]) + "..."
 	}
 	msg := fmt.Sprintf("subagent %s %s: %s\n%s", childID, status, security.RedactDiagnostic(task), body)
-	_, _ = e.inboxStore.Send(parent, childID, msg)
+	if e.inboxStore == nil || origin.SessionID == "" {
+		e.logger.Error("subagent result could not be saved", "child", childID, "reason", "inbox or parent session unavailable")
+	} else {
+		id, sendErr := e.inboxStore.SendScoped(origin.SessionID, childID, msg, origin.WakeScope)
+		if sendErr != nil {
+			e.logger.Error("subagent result could not be saved", "child", childID, "error", security.ErrorSummary(sendErr))
+		} else {
+			origin.MessageID = id
+		}
+	}
+	if e.spawnNotify != nil {
+		e.spawnNotify(toolssubagent.WithSpawnOrigin(ctx, origin), childID, task, output, err)
+	}
 }
 
 // AuditStore returns the audit log store for agent-layer integration
@@ -656,7 +656,7 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 
 		// Batch 21: hardware (registered below on Linux)
 		toolssubagent.BuildInterruptAgentTool(e.subagentReg),
-		toolssubagent.BuildSessionsWaitTool(e.subagentReg),
+		toolssubagent.BuildSessionsWaitTool(e.subagentReg, agent.SteeringPending),
 		toolssessions.BuildSessionsYieldTool(e.subagentReg),
 		toolssubagent.BuildCloseAgentTool(e.subagentReg),
 		toolssubagent.BuildSendInputTool(e.subagentReg),
@@ -780,9 +780,34 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 	}
 
 	for _, tool := range e.tools {
+		if tool.Name == "sessions_spawn" && tool.Func != nil {
+			run := tool.Func
+			tool.Func = func(ctx context.Context, args json.RawMessage) (any, error) {
+				origin, _ := toolssubagent.SpawnOriginFromContext(ctx)
+				if origin.Parent != agent {
+					origin = toolssubagent.SpawnOrigin{Parent: agent}
+					if e.sessionIDFn != nil {
+						origin.SessionID = e.sessionIDFn()
+					}
+				}
+				origin.MessageID = 0
+				return run(toolssubagent.WithSpawnOrigin(ctx, origin), args)
+			}
+		}
 		if isDiscoveryTool(tool.Name) && tool.Func != nil {
 			run := tool.Func
 			tool.Func = func(ctx context.Context, args json.RawMessage) (any, error) {
+				mcpAllowed := e.toolDiscoveryPolicy == nil
+				if e.toolDiscoveryPolicy != nil {
+					for _, name := range e.toolDiscoveryPolicy(ctx, agent.ToolNames()) {
+						mcpAllowed = mcpAllowed || name == "mcp"
+					}
+				}
+				if mcpAllowed {
+					if err := e.mcpStore.refreshCatalogs(ctx); err != nil {
+						return nil, err
+					}
+				}
 				if e.toolDiscoveryPolicy != nil {
 					remoteNames := e.mcpStore.discoveryNames()
 					names := append(agent.ToolNames(), remoteNames...)

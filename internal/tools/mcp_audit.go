@@ -84,7 +84,7 @@ func buildMCPAuditTool(store *MCPStore) *agentcore.Tool {
 			report := mcpAuditReport{Server: params.Server, Scope: "tool_metadata", Tools: []mcpToolDef{}, Candidates: []evolution.Finding{}}
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			definitions, err := server.client.ListTools(probeCtx)
+			definitions, _, err := server.stableToolList(probeCtx)
 			if err != nil {
 				report.Errors = []string{err.Error()}
 				report.RequiresReview = true

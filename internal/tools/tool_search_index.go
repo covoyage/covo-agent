@@ -3,7 +3,6 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"math"
 	"path/filepath"
 	"slices"
@@ -18,15 +17,17 @@ import (
 )
 
 type toolSearchCache struct {
-	mu        sync.Mutex
-	documents map[string]*toolSearchCachedDocument
-	index     *toolSearchIndex
+	mu           sync.Mutex
+	documents    map[string]*toolSearchCachedDocument
+	index        *toolSearchIndex
+	preparations *toolSearchPreparationPool
 }
 
 type toolSearchCachedDocument struct {
 	definition  toolSearchDefinition
 	document    toolSearchDocument
 	frequencies map[string]int
+	prepared    *toolSearchPreparedDocument
 }
 
 type toolSearchDocument struct {
@@ -68,6 +69,7 @@ type toolSearchSource struct {
 	Server     string `json:"server"`
 	Tool       string `json:"tool"`
 	Connection string `json:"connection"`
+	Revision   uint64 `json:"revision,omitempty"`
 }
 
 func toolSearchDefinitions(defs []agentcore.ToolDefinition) []toolSearchDefinition {
@@ -98,46 +100,22 @@ func (cache *toolSearchCache) snapshotCatalog(entries []toolSearchDefinition) (*
 			documents[definition.Name] = cached
 			continue
 		}
-		encoded, err := json.Marshal(definition)
+		pool := cache.preparations
+		if pool == nil {
+			pool = &sharedToolSearchPreparations
+		}
+		prepared, err := pool.acquire(definition)
 		if err != nil {
-			return nil, fmt.Errorf("encode tool %q: %w", definition.Name, err)
+			return nil, err
 		}
-		decoder := json.NewDecoder(bytes.NewReader(encoded))
-		decoder.UseNumber()
-		var frozen toolSearchDefinition
-		if err := decoder.Decode(&frozen); err != nil {
-			return nil, fmt.Errorf("decode tool %q: %w", definition.Name, err)
-		}
-		parameters, err := json.Marshal(frozen.Parameters)
-		if err != nil {
-			return nil, fmt.Errorf("encode schema for tool %q: %w", definition.Name, err)
-		}
-		text := frozen.Name + " " + frozen.Description + " " + strings.Join(frozen.RetrievalTerms, " ") + " " + strings.Join(toolSearchSchemaText(frozen.Parameters), " ")
-		tokens := toolSearchTokens(text)
-		frequencies := make(map[string]int)
-		for _, token := range tokens {
-			frequencies[token]++
-			if stem := toolSearchStemKey(token); stem != "" {
-				frequencies[stem]++
-			}
-		}
-		summary, _, _ := strings.Cut(frozen.Description, "\n")
-		summary, _, _ = strings.Cut(summary, ". ")
-		summaryTerms := make(map[string]bool)
-		for _, token := range toolSearchTokens(frozen.Name + " " + summary + " " + strings.Join(frozen.RetrievalTerms, " ")) {
-			summaryTerms[token] = true
-			if stem := toolSearchStemKey(token); stem != "" {
-				summaryTerms[stem] = true
-			}
+		frozen := prepared.definition
+		document := prepared.document
+		if definition.Source != nil {
+			source := *definition.Source
+			frozen.Source, document.source = &source, &source
 		}
 		documents[definition.Name] = &toolSearchCachedDocument{
-			definition: frozen,
-			document: toolSearchDocument{
-				name: frozen.Name, nameTokens: toolSearchTokens(frozen.Name), nameStem: toolSearchStemKey(strings.ToLower(frozen.Name)),
-				summaryTerms: summaryTerms, termFrequencies: frequencies, description: frozen.Description,
-				parameters: parameters, source: frozen.Source, length: len(tokens),
-			},
-			frequencies: frequencies,
+			definition: frozen, document: document, frequencies: prepared.frequencies, prepared: prepared,
 		}
 		changed = true
 	}

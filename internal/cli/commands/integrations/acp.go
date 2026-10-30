@@ -65,13 +65,17 @@ func NewACPCommand() *cobra.Command {
 			if loaded, err := cli.LoadConfig(); err == nil && loaded != nil && loaded.Logging != nil {
 				retainDays = loaded.Logging.RetainDays
 			}
-			logFile, err := logutil.OpenAppLog(homeDir, logutil.ResolveRetainDays(retainDays))
+			logFile, err := logutil.OpenAsyncAppLog(homeDir, logutil.ResolveRetainDays(retainDays))
 			var logWriter io.Writer = logFile
 			if err != nil {
 				log.Printf("open log file: %v", err)
 				logWriter = os.Stderr
 			} else {
-				defer logFile.Close()
+				defer func() {
+					if err := logFile.Close(); err != nil {
+						fmt.Fprintf(os.Stderr, "covo-agent diagnostic logging: %v\n", err)
+					}
+				}()
 			}
 			logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{
 				Level: logutil.ResolveLevel(slog.LevelWarn),

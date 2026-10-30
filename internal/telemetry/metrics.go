@@ -6,6 +6,7 @@ import (
 	gometrics "runtime/metrics"
 	"time"
 
+	"github.com/covoyage/covo-agent/internal/lifecycle"
 	"github.com/covoyage/covonaut/agentcore"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -20,6 +21,7 @@ type ModelMetricsRecorder struct {
 	opDuration metric.Float64Histogram
 	cost       metric.Float64Counter
 	errors     metric.Int64Counter
+	wallTime   metric.Float64Histogram
 }
 
 func newModelMetricsRecorder(meter metric.Meter) *ModelMetricsRecorder {
@@ -57,7 +59,32 @@ func newModelMetricsRecorder(meter metric.Meter) *ModelMetricsRecorder {
 	if err != nil {
 		errors, _ = meter.Int64Counter("covo_agent.errors")
 	}
-	return &ModelMetricsRecorder{tokenUsage: tokenUsage, opDuration: opDuration, cost: cost, errors: errors}
+	wallTime, err := meter.Float64Histogram("covo_agent.wall_time",
+		metric.WithDescription("Exclusive observed wall time by scope and category; not a causal critical path"),
+		metric.WithUnit("s"))
+	if err != nil {
+		wallTime, _ = meter.Float64Histogram("covo_agent.wall_time")
+	}
+	return &ModelMetricsRecorder{tokenUsage: tokenUsage, opDuration: opDuration, cost: cost, errors: errors, wallTime: wallTime}
+}
+
+func (r *ModelMetricsRecorder) RecordWallTiming(ctx context.Context, event lifecycle.TimingEvent) {
+	if r == nil || r.wallTime == nil {
+		return
+	}
+	for _, category := range []struct {
+		name     string
+		duration time.Duration
+	}{
+		{"model", event.Model}, {"auxiliary", event.Auxiliary}, {"approval", event.Approval},
+		{"tools", event.Tools}, {"overhead", event.Overhead},
+	} {
+		r.wallTime.Record(ctx, category.duration.Seconds(), metric.WithAttributes(
+			attribute.String("scope", event.Scope),
+			attribute.String("category", category.name),
+			attribute.String("status", event.Status),
+		))
+	}
 }
 
 // RecordModelCall records token usage and duration for a completed LLM call.

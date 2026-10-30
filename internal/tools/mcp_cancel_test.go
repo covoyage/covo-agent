@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -159,5 +160,55 @@ func TestMCPHTTPCancelNotification(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("HTTP cancellation not notified")
+	}
+}
+
+func TestMCPHTTPSSECancelNotification(t *testing.T) {
+	started := make(chan struct{})
+	notifications := make(chan rpcRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request rpcRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.Method == "notifications/cancelled" {
+			notifications <- request
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := &httpClient{endpoint: server.URL, httpCli: server.Client()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := client.CallTool(ctx, "slow", nil); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("SSE request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SSE cancellation lost cause: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSE cancellation blocked")
+	}
+	select {
+	case notification := <-notifications:
+		if notification.Method != "notifications/cancelled" {
+			t.Fatalf("unexpected notification: %+v", notification)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSE request cancellation was not notified")
 	}
 }

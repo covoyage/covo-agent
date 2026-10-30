@@ -14,6 +14,7 @@ import (
 // NewCovoAgent is honored by Run, aborting the run before the provider is
 // ever called.
 func TestClaudeHooks_E2E_UserPromptSubmitDenyBlocksRun(t *testing.T) {
+	t.Setenv("COVO_ROLLOUT", "true")
 	home := t.TempDir()
 	work := t.TempDir()
 	mustWrite(t, filepath.Join(home, ".claude", "hooks.json"),
@@ -50,6 +51,16 @@ func TestClaudeHooks_E2E_UserPromptSubmitDenyBlocksRun(t *testing.T) {
 	}
 	if mock.calls != 0 {
 		t.Errorf("provider must not be called when the input is denied, got %d calls", mock.calls)
+	}
+	if entries := ca.Trajectory().Snapshot(); len(entries) != 0 {
+		t.Fatalf("denied prompt entered trajectory: %+v", entries)
+	}
+	snapshot, traceErr := ca.RolloutRecorder().Rollout()
+	if traceErr != nil {
+		t.Fatal(traceErr)
+	}
+	if len(snapshot.History) != 0 || len(snapshot.Turns) != 0 {
+		t.Fatal("denied prompt entered rollout history or inference")
 	}
 }
 

@@ -37,6 +37,8 @@ func BuildRunCodeToolWithRegistry(agent *agentcore.Agent) *agentcore.Tool {
 			"Use this when you need to compose multiple tool calls with control flow,",
 			"loops, or intermediate processing — instead of making individual tool calls.",
 			"Nested ToolCall runs the same hooks and approval path as a direct tool call.",
+			"stdout and diagnostic stderr each retain at most 100 KiB (head and tail).",
+			"Check truncated, omitted_bytes, output_complete and output_drain_timed_out separately from exit_code.",
 		}, "\n"),
 		Parameters: map[string]any{
 			"type": "object",
@@ -92,15 +94,36 @@ func BuildRunCodeToolWithRegistry(agent *agentcore.Agent) *agentcore.Tool {
 			// nested calls re-enter the approval chain, so a runaway loop
 			// must not be able to spam it indefinitely.
 			result, err := codemode.Execute(runCtx, tools, params.Code, nestedRunCodeExecutor(agent), timeout, 0)
-			if err != nil {
+			if result == nil {
 				return nil, err
 			}
-			return map[string]any{
-				"output":    result.Output,
-				"exit_code": result.ExitCode,
-				"duration":  result.Duration,
-				"timed_out": result.TimedOut,
-			}, nil
+			status := "ok"
+			if result.TimedOut {
+				status = "timed_out"
+			} else if err != nil || result.ExitCode != 0 {
+				status = "error"
+			}
+			output := map[string]any{
+				"status":                 status,
+				"output":                 result.Output,
+				"exit_code":              result.ExitCode,
+				"duration":               result.Duration,
+				"timed_out":              result.TimedOut,
+				"output_bytes":           result.OutputBytes,
+				"retained_bytes":         result.RetainedBytes,
+				"omitted_bytes":          result.OmittedBytes,
+				"stdout_bytes":           result.StdoutBytes,
+				"stderr_bytes":           result.StderrBytes,
+				"truncated":              result.Truncated,
+				"output_complete":        result.OutputComplete,
+				"output_drain_timed_out": result.OutputDrainTimedOut,
+			}
+			if err != nil {
+				output["error"] = err.Error()
+				return output, fmt.Errorf("run_code failed (exit_code=%d, output_complete=%t, output_drain_timed_out=%t, omitted_bytes=%d): %w\nRetained output:\n%s",
+					result.ExitCode, result.OutputComplete, result.OutputDrainTimedOut, result.OmittedBytes, err, result.Output)
+			}
+			return output, nil
 		},
 	}
 }

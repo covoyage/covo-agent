@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -16,9 +17,11 @@ import (
 )
 
 type Manager struct {
-	store       *sqlite.Store
-	sessionsDir string
-	currentID   string
+	store          *sqlite.Store
+	sessionsDir    string
+	currentID      string
+	idMu           sync.RWMutex
+	currentVersion uint64
 }
 
 func NewManager(homeDir string) (*Manager, error) {
@@ -49,12 +52,19 @@ func (m *Manager) DB() *sqlite.Store {
 }
 
 func (m *Manager) CurrentID() string {
-	return m.currentID
+	id, _ := m.CurrentIdentity()
+	return id
+}
+
+func (m *Manager) CurrentIdentity() (string, uint64) {
+	m.idMu.RLock()
+	defer m.idMu.RUnlock()
+	return m.currentID, m.currentVersion
 }
 
 func (m *Manager) NewSession(ctx context.Context, cwd string) (string, error) {
 	sessionID := generateSessionID()
-	m.currentID = sessionID
+	m.SetCurrentSessionID(sessionID)
 	if m.store != nil {
 		_ = m.store.EnsureSession(ctx, sessionID, normalizeSessionCwd(cwd))
 	}
@@ -104,7 +114,7 @@ func (m *Manager) LatestSessionID(ctx context.Context, cwd string) (string, erro
 
 // EnsureCurrentSession creates a session if none is active. Used at startup.
 func (m *Manager) EnsureCurrentSession(ctx context.Context, cwd string) {
-	if m.currentID != "" {
+	if m.CurrentID() != "" {
 		return
 	}
 	id, _ := m.NewSession(ctx, cwd)
@@ -114,6 +124,11 @@ func (m *Manager) EnsureCurrentSession(ctx context.Context, cwd string) {
 // SetCurrentSessionID sets the current session ID without creating a new session.
 // Used by --session-id flag to resume or start with a specific ID.
 func (m *Manager) SetCurrentSessionID(id string) {
+	m.idMu.Lock()
+	defer m.idMu.Unlock()
+	if m.currentID != id {
+		m.currentVersion++
+	}
 	m.currentID = id
 }
 
@@ -122,18 +137,18 @@ func (m *Manager) ResumeSession(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	m.currentID = fullID
+	m.SetCurrentSessionID(fullID)
 	return nil
 }
 
 // ForkSession creates a new session as a branch of the current one,
 // copying all messages from the parent session and recording the parent_id.
 func (m *Manager) ForkSession(ctx context.Context) (string, error) {
-	if m.currentID == "" {
+	parentID := m.CurrentID()
+	if parentID == "" {
 		return "", fmt.Errorf("no active session")
 	}
 	newID := generateSessionID()
-	parentID := m.currentID
 
 	// Ensure parent session row exists before copying
 	_ = m.store.EnsureSession(ctx, parentID, "")
@@ -149,7 +164,7 @@ func (m *Manager) ForkSession(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("fork: copy messages: %w", err)
 	}
 
-	m.currentID = newID
+	m.SetCurrentSessionID(newID)
 	return newID, nil
 }
 
@@ -202,8 +217,8 @@ func (m *Manager) ListSessions(ctx context.Context) ([]covosession.Info, error) 
 }
 
 func (m *Manager) DeleteSession(ctx context.Context, sessionID string) error {
-	if m.currentID == sessionID {
-		m.currentID = ""
+	if m.CurrentID() == sessionID {
+		m.SetCurrentSessionID("")
 	}
 	return m.store.DeleteSession(ctx, sessionID)
 }
@@ -221,7 +236,7 @@ func (m *Manager) SetSummary(ctx context.Context, sessionID, summary string) err
 }
 
 func (m *Manager) ParentID() string {
-	if m.currentID == "" {
+	if m.CurrentID() == "" {
 		return ""
 	}
 	ctx := context.Background()
@@ -230,7 +245,7 @@ func (m *Manager) ParentID() string {
 		return ""
 	}
 	for _, info := range infos {
-		if info.ID == m.currentID {
+		if info.ID == m.CurrentID() {
 			return info.ParentID
 		}
 	}
@@ -280,7 +295,7 @@ func (m *Manager) FormatSessionInfo(info covosession.Info) string {
 		fork = fmt.Sprintf(" ↤%s", info.ParentSession[:8])
 	}
 	marker := ""
-	if info.ID == m.currentID {
+	if info.ID == m.CurrentID() {
 		marker = " *"
 	}
 	return fmt.Sprintf("  %-10s%s%s %s  %3d msgs  %s%s",
@@ -302,17 +317,18 @@ func (m *Manager) LoadPromptQueue(ctx context.Context, sessionID string) ([]prom
 }
 
 func (m *Manager) Close() {
-	if m.currentID != "" && m.store != nil {
+	id := m.CurrentID()
+	if id != "" && m.store != nil {
 		ctx := context.Background()
-		msgCount, msgErr := m.store.MessageCount(ctx, m.currentID)
-		queueCount, queueErr := m.store.PromptQueueCount(ctx, m.currentID)
+		msgCount, msgErr := m.store.MessageCount(ctx, id)
+		queueCount, queueErr := m.store.PromptQueueCount(ctx, id)
 		// Drop unused empty sessions, but keep a session that still has a
 		// queued prompt even if no messages were persisted yet.
 		if msgErr == nil && queueErr == nil && msgCount == 0 && queueCount == 0 {
-			_ = m.store.DeleteSession(ctx, m.currentID)
+			_ = m.store.DeleteSession(ctx, id)
 		}
 	}
-	m.currentID = ""
+	m.SetCurrentSessionID("")
 	if m.store != nil {
 		m.store.Close()
 	}
