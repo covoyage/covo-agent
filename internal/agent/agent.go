@@ -498,6 +498,22 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	if !toolbinding.Supported() {
 		return nil, toolbinding.ErrUnsupportedSDK
 	}
+	if !compactionPublicationSupported() {
+		return nil, fmt.Errorf("ordinary compaction requires coordinated covonaut SDK publication support")
+	}
+	if _, supported := any(new(agentcore.Agent)).(interface{ NormalizeProviderFailure(error, int) error }); !supported {
+		return nil, fmt.Errorf("provider failure classification requires coordinated covonaut SDK support")
+	}
+	if _, supported := any(new(agentcore.Agent)).(interface{ SetOutputRecoveryRetries(int) error }); !supported {
+		return nil, fmt.Errorf("empty-output recovery requires coordinated covonaut SDK support")
+	}
+	if len(agenttools.DirectMCPNames(cfg.MCPServers)) > 0 {
+		if _, supported := any(new(agentcore.Agent)).(interface {
+			ModelToolDefinitionForContext(context.Context, string) (agentcore.ToolDefinition, bool)
+		}); !supported {
+			return nil, fmt.Errorf("direct MCP visibility requires coordinated covonaut SDK support")
+		}
+	}
 	// Auto-create GitWorktree if COVO_WORKTREE=true and not explicitly provided
 	if cfg.GitWorktree == nil && os.Getenv("COVO_WORKTREE") == "true" && cfg.WorkingDir != "" {
 		gw := NewGitWorktree(cfg.WorkingDir)
@@ -746,6 +762,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				for name, server := range cfg.MCPServers {
 					server.Args = append([]string(nil), server.Args...)
 					server.Env = append([]string(nil), server.Env...)
+					server.AlwaysDirectTools = append([]string(nil), server.AlwaysDirectTools...)
 					childCfg.MCPServers[name] = server
 				}
 			}
@@ -1132,6 +1149,9 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	// Wrap the context engine in EnhancedContextEngine (carried state,
 	// boundary markers, compression switch).
 	ca.wrapContextEngine(cfg)
+	if err := ca.installCompactionCommitter(); err != nil {
+		return nil, err
+	}
 
 	// Auto-connect MCP servers defined in config.
 	if len(cfg.MCPServers) > 0 && ca.agentTools != nil {
@@ -1506,6 +1526,8 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 		PlatformName:    func() string { return platform },
 		PlanModeChecker: func() bool { return ca.IsPlanMode() },
 		LeanMode:        cfg.LeanTools,
+		AlwaysDirect:    agenttools.DirectMCPNames(cfg.MCPServers),
+		DirectActive:    ca.agentTools.DirectMCPActive,
 		LeanCyber:       cfg.Mode.IsCyberFamily(),
 		CyberMode:       cfg.Mode.IsCyberFamily(),
 		Logger:          logger,
@@ -2085,6 +2107,10 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 	// Re-wrap the context engine in EnhancedContextEngine (carried state,
 	// boundary markers, compression switch).
 	ca.wrapContextEngine(cfg)
+
+	if err := ca.installCompactionCommitter(); err != nil {
+		return err
+	}
 
 	// Update the auxiliary client with the new main provider/model so
 	// model-only overrides re-resolve to the new provider. Full auxiliary

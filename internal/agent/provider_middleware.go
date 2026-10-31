@@ -49,7 +49,7 @@ func (m *costTrackingMiddleware) recordUsage(ctx context.Context, model string, 
 
 func (m *costTrackingMiddleware) Complete(ctx context.Context, req *agentcore.ProviderRequest) (*agentcore.ProviderResponse, error) {
 	resp, err := m.inner.Complete(ctx, req)
-	if err == nil && resp != nil {
+	if resp != nil {
 		u := resp.Usage
 		m.recordUsage(ctx, req.Model, &u)
 	}

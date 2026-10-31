@@ -12,8 +12,16 @@ import (
 // ReplaceTransitionSnapshot is reserved for an admitted model/mode transition.
 // The ordinary append-oriented Save path is deliberately unchanged.
 func (s *Store) ReplaceTransitionSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
+	return s.replaceSnapshot(ctx, id, snapshot)
+}
+
+func (s *Store) ReplaceCompactionSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
+	return s.replaceSnapshot(ctx, id, snapshot)
+}
+
+func (s *Store) replaceSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
 	if id == "" {
-		return fmt.Errorf("model transition session ID is required")
+		return fmt.Errorf("snapshot session ID is required")
 	}
 	type encoded struct {
 		message        agentcore.Message
@@ -23,7 +31,7 @@ func (s *Store) ReplaceTransitionSnapshot(ctx context.Context, id string, snapsh
 	for i, message := range snapshot.Messages {
 		payload, err := json.Marshal(message)
 		if err != nil {
-			return fmt.Errorf("encode transition message %d: %w", i, err)
+			return fmt.Errorf("encode snapshot message %d: %w", i, err)
 		}
 		calls, err := json.Marshal(message.ToolCalls)
 		if err != nil {
@@ -44,7 +52,7 @@ func (s *Store) ReplaceTransitionSnapshot(ctx context.Context, id string, snapsh
 			return err
 		}
 		if rows != 1 {
-			return fmt.Errorf("model transition session %q does not exist", id)
+			return fmt.Errorf("snapshot session %q does not exist", id)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=?`, id); err != nil {
 			return err

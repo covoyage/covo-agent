@@ -380,6 +380,33 @@ func TestToolsetFilterMCPDiscoveryPolicy(t *testing.T) {
 	check(false)
 }
 
+func TestMCPDirectLeanVisibilityPreservesRoleAndNamePolicy(t *testing.T) {
+	names := []string{"mcp", "mcp__server__query"}
+	platform := NewPlatformToolsets("cli")
+	platform.SetOverride("cli", []string{"mcp"})
+	filter := NewToolsetFilter(ToolsetFilterConfig{Platform: platform, LeanMode: true, AlwaysDirect: map[string]bool{"mcp__server__query": true}})
+	preview := filter.Preview(names)
+	found := false
+	for _, name := range preview.Kept {
+		found = found || name == "mcp__server__query"
+	}
+	if !found {
+		t.Fatal("configured MCP direct schema remained hidden by lean")
+	}
+	filter = NewToolsetFilter(ToolsetFilterConfig{Platform: platform, LeanMode: true, AlwaysDirect: map[string]bool{"mcp__server__query": true},
+		NameFilter: func(name string) bool { return name != "mcp__server__query" }})
+	preview = filter.Preview(names)
+	if preview.Excluded["mcp__server__query"] != "name filter" {
+		t.Fatal("direct config bypassed name policy", preview)
+	}
+	filter = NewToolsetFilter(ToolsetFilterConfig{Platform: platform, LeanMode: true, AlwaysDirect: map[string]bool{"mcp__server__query": true},
+		ContextFilter: func(context.Context, string) bool { return false }})
+	preview = filter.DiscoveryPreview(context.Background(), names)
+	if preview.Excluded["mcp__server__query"] != "role policy" {
+		t.Fatal("direct config bypassed role policy", preview)
+	}
+}
+
 func TestToolsetFilter_NilNameFilterKeepsAll(t *testing.T) {
 	platform := NewPlatformToolsets("cli")
 	platform.SetOverride("cli", []string{"read", "bash", "web_fetch"})

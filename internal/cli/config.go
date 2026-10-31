@@ -13,10 +13,11 @@ import (
 )
 
 type MCPServerConfig struct {
-	Command string   `yaml:"command"`
-	Args    []string `yaml:"args,omitempty"`
-	Env     []string `yaml:"env,omitempty"`
-	Timeout int      `yaml:"timeout,omitempty"`
+	AlwaysDirectTools []string `yaml:"always_direct_tools,omitempty"`
+	Command           string   `yaml:"command"`
+	Args              []string `yaml:"args,omitempty"`
+	Env               []string `yaml:"env,omitempty"`
+	Timeout           int      `yaml:"timeout,omitempty"`
 }
 
 type AuxiliaryModelConfig struct {
@@ -139,29 +140,33 @@ type CustomModeTools struct {
 }
 
 type Config struct {
-	savePath        string
-	saveHash        string
-	saveBase        []byte
-	Provider        string                     `yaml:"provider"`
-	Model           string                     `yaml:"model"`
-	Mode            string                     `yaml:"mode"`
-	ScopedModels    []string                   `yaml:"scoped_models,omitempty"`
-	ModelConfig     *ModelConfig               `yaml:"model_config,omitempty"`
-	Display         *DisplayConfig             `yaml:"display,omitempty"`
-	Env             map[string]string          `yaml:"env,omitempty"`
-	Skills          *SkillsConfig              `yaml:"skills,omitempty"`
-	Tools           *ToolsConfig               `yaml:"tools,omitempty"`
-	Curator         *CuratorConfig             `yaml:"curator,omitempty"`
-	Auxiliary       *AuxiliaryConfig           `yaml:"auxiliary,omitempty"`
-	MCPServers      map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
-	Execution       *ExecutionConfig           `yaml:"execution,omitempty"`
-	ComputerUse     *bool                      `yaml:"computer_use,omitempty"`
-	Context         *ContextConfig             `yaml:"context,omitempty"`
-	Approvals       *ApprovalsConfig           `yaml:"approvals,omitempty"`
-	FileTools       *FileToolsConfig           `yaml:"file_tools,omitempty"`
-	CustomProviders []CustomProvider           `yaml:"custom_providers,omitempty"`
-	CustomModes     []CustomModeConfig         `yaml:"custom_modes,omitempty"`
-	Logging         *LoggingConfig             `yaml:"logging,omitempty"`
+	hosted               bool
+	projectDir           string
+	sources              []ConfigSource
+	ignoredProjectFields []IgnoredConfigField
+	savePath             string
+	saveHash             string
+	saveBase             []byte
+	Provider             string                     `yaml:"provider"`
+	Model                string                     `yaml:"model"`
+	Mode                 string                     `yaml:"mode"`
+	ScopedModels         []string                   `yaml:"scoped_models,omitempty"`
+	ModelConfig          *ModelConfig               `yaml:"model_config,omitempty"`
+	Display              *DisplayConfig             `yaml:"display,omitempty"`
+	Env                  map[string]string          `yaml:"env,omitempty"`
+	Skills               *SkillsConfig              `yaml:"skills,omitempty"`
+	Tools                *ToolsConfig               `yaml:"tools,omitempty"`
+	Curator              *CuratorConfig             `yaml:"curator,omitempty"`
+	Auxiliary            *AuxiliaryConfig           `yaml:"auxiliary,omitempty"`
+	MCPServers           map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
+	Execution            *ExecutionConfig           `yaml:"execution,omitempty"`
+	ComputerUse          *bool                      `yaml:"computer_use,omitempty"`
+	Context              *ContextConfig             `yaml:"context,omitempty"`
+	Approvals            *ApprovalsConfig           `yaml:"approvals,omitempty"`
+	FileTools            *FileToolsConfig           `yaml:"file_tools,omitempty"`
+	CustomProviders      []CustomProvider           `yaml:"custom_providers,omitempty"`
+	CustomModes          []CustomModeConfig         `yaml:"custom_modes,omitempty"`
+	Logging              *LoggingConfig             `yaml:"logging,omitempty"`
 }
 
 // LoggingConfig controls application log files under the home directory.
@@ -286,24 +291,11 @@ func sameFile(a, b string) (bool, error) {
 // a project-level config exists near CWD, merges it on top (project values
 // override global defaults). Returns the merged Config.
 func LoadConfig() (*Config, error) {
-	cfg, err := loadGlobalConfig()
-	if err != nil {
-		return nil, err
-	}
-
-	// Merge project-level config if present.
 	cwd, err := os.Getwd()
-	if err == nil {
-		projPath, pErr := FindProjectConfigPath(cwd)
-		if pErr == nil && projPath != "" {
-			projCfg, pErr := loadConfigFile(projPath)
-			if pErr == nil {
-				cfg = MergeConfig(cfg, projCfg)
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("resolve configuration directory: %w", err)
 	}
-
-	return cfg, nil
+	return loadConfigLayers(cwd, false)
 }
 
 // loadGlobalConfig loads config from the canonical global location
@@ -323,6 +315,7 @@ func LoadConfigFrom(dir string) (*Config, error) {
 
 func loadConfigFile(cfgPath string) (*Config, error) {
 	cfg := DefaultConfig()
+	cfg.sources = []ConfigSource{{Path: cfgPath, Executable: true}}
 
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -350,6 +343,15 @@ func MergeConfig(global, project *Config) *Config {
 		return global
 	}
 	out := *global // shallow copy
+	out.sources = append(append([]ConfigSource(nil), global.sources...), project.sources...)
+	out.ignoredProjectFields = append(append([]IgnoredConfigField(nil), global.ignoredProjectFields...), project.ignoredProjectFields...)
+	if global.Env != nil {
+		out.Env = make(map[string]string, len(global.Env))
+		for key, value := range global.Env {
+			out.Env[key] = value
+		}
+	}
+	out.MCPServers = cloneMCPServers(global.MCPServers)
 
 	if project.Provider != "" {
 		out.Provider = project.Provider
@@ -368,11 +370,10 @@ func MergeConfig(global, project *Config) *Config {
 	}
 	if project.Env != nil {
 		if out.Env == nil {
-			out.Env = project.Env
-		} else {
-			for k, v := range project.Env {
-				out.Env[k] = v
-			}
+			out.Env = make(map[string]string)
+		}
+		for k, v := range project.Env {
+			out.Env[k] = v
 		}
 	}
 	if project.Tools != nil {
@@ -383,17 +384,15 @@ func MergeConfig(global, project *Config) *Config {
 			out.Skills = project.Skills
 		} else {
 			sk := *out.Skills
-			sk.AdditionalDirs = append(sk.AdditionalDirs, project.Skills.AdditionalDirs...)
-			sk.URLs = append(sk.URLs, project.Skills.URLs...)
-			sk.Disabled = append(sk.Disabled, project.Skills.Disabled...)
-			if project.Skills.Config != nil {
-				if sk.Config == nil {
-					sk.Config = project.Skills.Config
-				} else {
-					for k, v := range project.Skills.Config {
-						sk.Config[k] = v
-					}
-				}
+			sk.AdditionalDirs = append(append([]string(nil), sk.AdditionalDirs...), project.Skills.AdditionalDirs...)
+			sk.URLs = append(append([]string(nil), sk.URLs...), project.Skills.URLs...)
+			sk.Disabled = append(append([]string(nil), sk.Disabled...), project.Skills.Disabled...)
+			sk.Config = make(map[string]string, len(out.Skills.Config)+len(project.Skills.Config))
+			for k, v := range out.Skills.Config {
+				sk.Config[k] = v
+			}
+			for k, v := range project.Skills.Config {
+				sk.Config[k] = v
 			}
 			out.Skills = &sk
 		}
@@ -405,10 +404,11 @@ func MergeConfig(global, project *Config) *Config {
 		out.Auxiliary = project.Auxiliary
 	}
 	if project.MCPServers != nil {
+		projectServers := cloneMCPServers(project.MCPServers)
 		if out.MCPServers == nil {
-			out.MCPServers = project.MCPServers
+			out.MCPServers = projectServers
 		} else {
-			for k, v := range project.MCPServers {
+			for k, v := range projectServers {
 				out.MCPServers[k] = v
 			}
 		}

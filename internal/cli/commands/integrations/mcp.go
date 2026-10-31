@@ -239,7 +239,7 @@ func cmdMCPServe() {
 		log.Printf("load .env: %v", err)
 	}
 	retainDays := 0
-	cfg, cfgErr := cli.LoadConfig()
+	cfg, cfgErr := cli.LoadHostedConfig("")
 	if cfgErr == nil && cfg != nil && cfg.Logging != nil {
 		retainDays = cfg.Logging.RetainDays
 	}

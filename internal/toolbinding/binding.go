@@ -29,6 +29,7 @@ func Definitions(ctx context.Context, agent *agentcore.Agent) ([]agentcore.ToolD
 	}); ok {
 		return bound.ToolDefinitionsForContext(ctx)
 	}
+
 	var definitions []agentcore.ToolDefinition
 	for _, name := range agent.ToolNames() {
 		if tool, ok := agent.GetTool(name); ok {
@@ -36,4 +37,13 @@ func Definitions(ctx context.Context, agent *agentcore.Agent) ([]agentcore.ToolD
 		}
 	}
 	return definitions, nil
+}
+
+func ModelDefinition(ctx context.Context, agent *agentcore.Agent, name string) (agentcore.ToolDefinition, bool) {
+	if bound, supported := any(agent).(interface {
+		ModelToolDefinitionForContext(context.Context, string) (agentcore.ToolDefinition, bool)
+	}); supported {
+		return bound.ModelToolDefinitionForContext(ctx, name)
+	}
+	return agentcore.ToolDefinition{}, false
 }

@@ -123,7 +123,7 @@ func (f *covoAgentFactory) CreateAgent(ctx context.Context, sessionID, cwd, mode
 	if err := cli.LoadDotEnv(); err != nil {
 		f.logger.Warn("load .env", "err", err)
 	}
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadHostedConfig(cwd)
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
@@ -193,7 +193,7 @@ func (f *covoAgentFactory) CreateAgent(ctx context.Context, sessionID, cwd, mode
 }
 
 func (f *covoAgentFactory) DefaultModel() string {
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadHostedConfig("")
 	if err != nil {
 		return "openrouter/owl-alpha"
 	}
@@ -201,7 +201,7 @@ func (f *covoAgentFactory) DefaultModel() string {
 }
 
 func (f *covoAgentFactory) DefaultMode() string {
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadHostedConfig("")
 	if err != nil {
 		return "general"
 	}
@@ -209,7 +209,7 @@ func (f *covoAgentFactory) DefaultMode() string {
 }
 
 func (f *covoAgentFactory) AvailableModes() []acplib.SessionMode {
-	if cfg, err := cli.LoadConfig(); err == nil {
+	if cfg, err := cli.LoadHostedConfig(""); err == nil {
 		shared.RegisterCustomModes(cfg)
 	}
 	modes := []acplib.SessionMode{
@@ -240,7 +240,7 @@ func (p *covoAuthProvider) AuthMethods() []any {
 	methods := []any{}
 
 	if cli.HasProviderConfigured() {
-		cfg, _ := cli.LoadConfig()
+		cfg, _ := cli.LoadHostedConfig("")
 		if cfg != nil {
 			provider := cli.ResolveProvider(cfg)
 			methods = append(methods, acplib.AuthMethodAgent{

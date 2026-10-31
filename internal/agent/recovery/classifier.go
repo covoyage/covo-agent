@@ -176,6 +176,30 @@ func ClassifyError(err error, statusCode int, provider, model string) Classified
 		Reason:     FailoverUnknown,
 		Retryable:  true,
 	}
+	if failure := normalizeProviderFailure(err, statusCode); failure != nil {
+		ce.StatusCode = failure.ProviderStatusCode()
+		ce.Retryable = failure.ProviderRetryable()
+		switch failure.ProviderFailureReason() {
+		case "billing":
+			ce.Reason = FailoverBilling
+			return ce
+		case "auth":
+			ce.Reason, ce.ShouldRotateCred = FailoverAuth, true
+			return ce
+		case "rate_limit":
+			ce.Reason, ce.ShouldRotateCred = FailoverRateLimit, true
+			return ce
+		case "server_error":
+			ce.Reason = FailoverServerError
+			return ce
+		case "context_overflow":
+			ce.Reason, ce.ShouldCompress = FailoverContextOverflow, true
+			return ce
+		case "retry_budget_exhausted":
+			return ce
+		}
+		statusCode = ce.StatusCode
+	}
 
 	switch {
 	case statusCode == 401 || statusCode == 403:
@@ -185,8 +209,7 @@ func ClassifyError(err error, statusCode int, provider, model string) Classified
 
 	case statusCode == 402:
 		ce.Reason = FailoverBilling
-		ce.ShouldRotateCred = true
-		ce.ShouldFallback = true
+		ce.Retryable = false
 		return ce
 
 	case statusCode == 429:
@@ -215,8 +238,7 @@ func ClassifyError(err error, statusCode int, provider, model string) Classified
 
 	if matchAny(msg, billingPatterns) {
 		ce.Reason = FailoverBilling
-		ce.ShouldRotateCred = true
-		ce.ShouldFallback = true
+		ce.Retryable = false
 		return ce
 	}
 
@@ -294,6 +316,7 @@ func matchAny(msg string, patterns []*regexp.Regexp) bool {
 func (r FailoverReason) IsTerminal() bool {
 	switch r {
 	case FailoverAuthPermanent,
+		FailoverBilling,
 		FailoverContentPolicyBlocked,
 		FailoverFormatError,
 		FailoverModelNotFound:
@@ -305,7 +328,7 @@ func (r FailoverReason) IsTerminal() bool {
 
 func (r FailoverReason) NeedsCredentialRotation() bool {
 	switch r {
-	case FailoverAuth, FailoverBilling, FailoverRateLimit:
+	case FailoverAuth, FailoverRateLimit:
 		return true
 	default:
 		return false
@@ -323,7 +346,7 @@ func (r FailoverReason) NeedsCompression() bool {
 
 func (r FailoverReason) NeedsFallback() bool {
 	switch r {
-	case FailoverBilling, FailoverModelNotFound, FailoverProviderPolicyBlocked:
+	case FailoverModelNotFound, FailoverProviderPolicyBlocked:
 		return true
 	default:
 		return false

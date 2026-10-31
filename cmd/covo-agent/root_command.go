@@ -74,7 +74,7 @@ func newRootCommand() *cobra.Command {
 			if err := applyLogLevelFlag(opts); err != nil {
 				return err
 			}
-			if err := initializeCommandRuntime(runtime); err != nil {
+			if err := initializeCommandRuntime(runtime, usesHostedConfiguration(cmd)); err != nil {
 				return err
 			}
 			// Apply OS-level sandbox early, before any file operations.
@@ -301,7 +301,20 @@ func newExecCommand(opts *rootOptions) *cobra.Command {
 	}
 }
 
-func initializeCommandRuntime(runtime *cli.CommandRuntime) error {
+func usesHostedConfiguration(cmd *cobra.Command) bool {
+	for current := cmd; current != nil; current = current.Parent() {
+		if current.Name() == "acp" {
+			return true
+		}
+		if current.Parent() != nil && ((current.Name() == "start" && current.Parent().Name() == "gateway") ||
+			(current.Name() == "serve" && current.Parent().Name() == "mcp")) {
+			return true
+		}
+	}
+	return false
+}
+
+func initializeCommandRuntime(runtime *cli.CommandRuntime, hosted bool) error {
 	if runtime.Cfg != nil {
 		return nil
 	}
@@ -313,7 +326,12 @@ func initializeCommandRuntime(runtime *cli.CommandRuntime) error {
 	if err := cli.LoadDotEnv(); err != nil {
 		log.Printf("load .env: %v", err)
 	}
-	cfg, err := cli.LoadConfig()
+	var cfg *cli.Config
+	if hosted {
+		cfg, err = cli.LoadHostedConfig("")
+	} else {
+		cfg, err = cli.LoadConfig()
+	}
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}

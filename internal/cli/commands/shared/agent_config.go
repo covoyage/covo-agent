@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"log/slog"
 	"os"
 	"strings"
 
@@ -37,10 +38,11 @@ func MCPAgentConfig(cfg *cli.Config) map[string]agenttools.MCPConfig {
 	if cfg != nil && cfg.MCPServers != nil {
 		for name, srv := range cfg.MCPServers {
 			m[name] = agenttools.MCPConfig{
-				Command: srv.Command,
-				Args:    srv.Args,
-				Env:     srv.Env,
-				Timeout: srv.Timeout,
+				Command:           srv.Command,
+				Args:              srv.Args,
+				Env:               srv.Env,
+				Timeout:           srv.Timeout,
+				AlwaysDirectTools: append([]string(nil), srv.AlwaysDirectTools...),
 			}
 		}
 	}
@@ -124,7 +126,10 @@ func SkillDisabled(cfg *cli.Config) []string {
 
 func SkillConfigFns(cfg *cli.Config) (func() map[string]string, func(key, value string) error) {
 	get := func() map[string]string {
-		loaded, err := cli.LoadConfig()
+		loaded, err := cfg.Reload()
+		if err != nil {
+			slog.Warn("reload skill configuration", "error", err)
+		}
 		if err != nil || loaded == nil || loaded.Skills == nil {
 			if cfg != nil && cfg.Skills != nil {
 				return cfg.Skills.Config
@@ -134,7 +139,7 @@ func SkillConfigFns(cfg *cli.Config) (func() map[string]string, func(key, value 
 		return loaded.Skills.Config
 	}
 	set := func(key, value string) error {
-		loaded, err := cli.LoadConfig()
+		loaded, err := cfg.ReloadStored()
 		if err != nil {
 			return err
 		}
@@ -145,6 +150,9 @@ func SkillConfigFns(cfg *cli.Config) (func() map[string]string, func(key, value 
 			loaded.Skills.Config = make(map[string]string)
 		}
 		loaded.Skills.Config[key] = value
+		if err := loaded.SaveStored(); err != nil {
+			return err
+		}
 		if cfg != nil {
 			if cfg.Skills == nil {
 				cfg.Skills = &cli.SkillsConfig{}
@@ -154,7 +162,7 @@ func SkillConfigFns(cfg *cli.Config) (func() map[string]string, func(key, value 
 			}
 			cfg.Skills.Config[key] = value
 		}
-		return cli.SaveConfig(loaded)
+		return nil
 	}
 	return get, set
 }

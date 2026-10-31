@@ -62,7 +62,7 @@ func NewACPCommand() *cobra.Command {
 				log.Printf("load .env: %v", err)
 			}
 			retainDays := 0
-			if loaded, err := cli.LoadConfig(); err == nil && loaded != nil && loaded.Logging != nil {
+			if loaded, err := cli.LoadHostedConfig(""); err == nil && loaded != nil && loaded.Logging != nil {
 				retainDays = loaded.Logging.RetainDays
 			}
 			logFile, err := logutil.OpenAsyncAppLog(homeDir, logutil.ResolveRetainDays(retainDays))

@@ -62,6 +62,17 @@ func (m *Manager) CurrentIdentity() (string, uint64) {
 	return m.currentID, m.currentVersion
 }
 
+// WithCurrentIdentity holds session switching out of an admitted publication.
+// The callback must not change or re-read this manager's current identity.
+func (m *Manager) WithCurrentIdentity(id string, version uint64, publish func() error) error {
+	m.idMu.RLock()
+	defer m.idMu.RUnlock()
+	if m.currentID != id || m.currentVersion != version {
+		return fmt.Errorf("session changed during compaction; original history retained")
+	}
+	return publish()
+}
+
 func (m *Manager) NewSession(ctx context.Context, cwd string) (string, error) {
 	sessionID := generateSessionID()
 	m.SetCurrentSessionID(sessionID)

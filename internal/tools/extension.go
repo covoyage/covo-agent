@@ -99,6 +99,9 @@ type Extension struct {
 	tools               []*agentcore.Tool
 	toolReview          *toolSchemaReview
 	toolDiscoveryPolicy func(context.Context, []string) []string
+	directMCPMu         sync.Mutex
+	directMCPSelections map[string]bool
+	directMCPBindings   map[string]directMCPBinding
 	toolProfile         string
 	workDir             string
 	parentMessages      func() []agentcore.Message
@@ -986,6 +989,7 @@ func (e *Extension) KanbanManager() *kanban.KanbanManager {
 // AutoConnectMCPServers reads MCP server configs from a map and connects
 // to each one. Logs warnings on failure but does not return an error.
 func (e *Extension) AutoConnectMCPServers(ctx context.Context, servers map[string]MCPConfig) {
+	e.setDirectMCPSelections(servers)
 	for name, srv := range servers {
 		if srv.Command == "" {
 			continue
@@ -1006,8 +1010,9 @@ func (e *Extension) NewCronScheduler(runner CronRunner) *CronScheduler {
 
 // MCPConfig represents an MCP server configuration.
 type MCPConfig struct {
-	Command string   `yaml:"command"`
-	Args    []string `yaml:"args,omitempty"`
-	Env     []string `yaml:"env,omitempty"` // env var names to pass through (resolved from os.Getenv at launch)
-	Timeout int      `yaml:"timeout,omitempty"`
+	AlwaysDirectTools []string `yaml:"always_direct_tools,omitempty"`
+	Command           string   `yaml:"command"`
+	Args              []string `yaml:"args,omitempty"`
+	Env               []string `yaml:"env,omitempty"` // env var names to pass through (resolved from os.Getenv at launch)
+	Timeout           int      `yaml:"timeout,omitempty"`
 }

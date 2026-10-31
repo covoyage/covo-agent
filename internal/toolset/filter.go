@@ -25,6 +25,8 @@ type ToolsetFilter struct {
 	nameFilter      func(string) bool // optional per-tool-name predicate (e.g. headless --tools)
 	contextFilter   func(context.Context, string) bool
 	leanMode        bool // hide long-tail schemas; keep them via tool_search
+	alwaysDirect    map[string]bool
+	directActive    func(string) bool
 	leanCyber       bool // keep scan/web schemas in lean cyber mode
 	cyberMode       bool // expose scan/finding tools only in cyber mode
 	logger          *slog.Logger
@@ -42,13 +44,19 @@ type ToolsetFilterConfig struct {
 	NameFilter      func(string) bool                  // optional per-tool-name predicate; nil = no extra filtering
 	ContextFilter   func(context.Context, string) bool // optional role/run-aware predicate
 	LeanMode        bool                               // hide long-tail schemas; keep them via tool_search
-	LeanCyber       bool                               // keep scan/web schemas when lean + cyber
-	CyberMode       bool                               // expose scan/finding tools only in cyber mode
+	AlwaysDirect    map[string]bool
+	DirectActive    func(string) bool
+	LeanCyber       bool // keep scan/web schemas when lean + cyber
+	CyberMode       bool // expose scan/finding tools only in cyber mode
 	Logger          *slog.Logger
 }
 
 // NewToolsetFilter creates a new toolset filter lifecycle hook.
 func NewToolsetFilter(cfg ToolsetFilterConfig) *ToolsetFilter {
+	direct := make(map[string]bool, len(cfg.AlwaysDirect))
+	for name, enabled := range cfg.AlwaysDirect {
+		direct[name] = enabled
+	}
 	if cfg.Filter == nil {
 		cfg.Filter = NewCachedFilter()
 	}
@@ -76,6 +84,8 @@ func NewToolsetFilter(cfg ToolsetFilterConfig) *ToolsetFilter {
 		contextFilter:   cfg.ContextFilter,
 		leanCyber:       cfg.LeanCyber,
 		leanMode:        cfg.LeanMode,
+		alwaysDirect:    direct,
+		directActive:    cfg.DirectActive,
 		cyberMode:       cfg.CyberMode,
 		logger:          cfg.Logger,
 	}
@@ -200,7 +210,7 @@ func (tf *ToolsetFilter) preview(ctx context.Context, allToolNames []string, app
 	}
 	for _, name := range allToolNames {
 		policyName := name
-		remoteMCP := !applyLean && strings.HasPrefix(name, "mcp__")
+		remoteMCP := strings.HasPrefix(name, "mcp__") && (!applyLean || tf.isDirect(name))
 		if remoteMCP {
 			policyName = "mcp"
 		}
@@ -432,10 +442,21 @@ var LeanCyberTools = map[string]bool{
 }
 
 func (tf *ToolsetFilter) leanVisible(name string) bool {
+	if tf.isDirect(name) {
+		return true
+	}
+
 	if LeanDirectTools[name] {
 		return true
 	}
 	return tf != nil && tf.leanCyber && LeanCyberTools[name]
+}
+
+func (tf *ToolsetFilter) isDirect(name string) bool {
+	if tf.directActive != nil {
+		return tf.directActive(name)
+	}
+	return tf.alwaysDirect[name]
 }
 
 // SetPlanModeChecker sets the function used to check if the agent is in

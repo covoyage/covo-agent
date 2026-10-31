@@ -364,7 +364,7 @@ func startGateway(pidFile string) {
 		fmt.Println("  PID file removed.")
 	}()
 
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadHostedConfig("")
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}

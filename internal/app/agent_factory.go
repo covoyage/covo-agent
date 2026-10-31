@@ -92,6 +92,7 @@ func cloneAgentConfig(config agent.CovoAgentConfig) agent.CovoAgentConfig {
 		for name, server := range config.MCPServers {
 			server.Args = append([]string(nil), server.Args...)
 			server.Env = append([]string(nil), server.Env...)
+			server.AlwaysDirectTools = append([]string(nil), server.AlwaysDirectTools...)
 			cloned.MCPServers[name] = server
 		}
 	}

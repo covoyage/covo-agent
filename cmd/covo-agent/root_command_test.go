@@ -31,6 +31,27 @@ func TestRootCommandRegistersLegacyCommands(t *testing.T) {
 	}
 }
 
+func TestHostedConfigurationSelectionBeforeInitialization(t *testing.T) {
+	root := newRootCommand()
+	for _, test := range []struct {
+		args   []string
+		hosted bool
+	}{
+		{[]string{"acp"}, true},
+		{[]string{"gateway", "start"}, true},
+		{[]string{"mcp", "serve"}, true},
+		{[]string{"gateway", "setup"}, false},
+		{[]string{"mcp", "list"}, false},
+		{[]string{"exec"}, false},
+		{[]string{}, false},
+	} {
+		cmd, _, err := root.Find(test.args)
+		if err != nil || usesHostedConfiguration(cmd) != test.hosted {
+			t.Fatalf("incorrect source policy for %v: %v", test.args, err)
+		}
+	}
+}
+
 func TestRootCommandLanguageAlias(t *testing.T) {
 	root := newRootCommand()
 	cmd, _, err := root.Find([]string{"lang"})

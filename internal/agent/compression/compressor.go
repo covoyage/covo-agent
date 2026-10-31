@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -135,14 +136,32 @@ func (e *EnhancedContextEngine) ShouldCompact(msgs []agentcore.Message, toolDefs
 }
 
 func (e *EnhancedContextEngine) Compress(ctx context.Context, msgs []agentcore.Message, focusTopic string) ([]agentcore.Message, int64, error) {
-	return e.compress(ctx, msgs, focusTopic, false)
+	return e.compress(ctx, msgs, focusTopic, false, nil)
 }
 
 func (e *EnhancedContextEngine) CompressForTransition(ctx context.Context, msgs []agentcore.Message, focusTopic string) ([]agentcore.Message, int64, error) {
-	return e.compress(ctx, msgs, focusTopic, true)
+	return e.compress(ctx, msgs, focusTopic, true, nil)
 }
 
-func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.Message, focusTopic string, strict bool) ([]agentcore.Message, int64, error) {
+func (e *EnhancedContextEngine) PrepareCompaction(ctx context.Context, msgs []agentcore.Message, focus string) ([]agentcore.Message, int64, func(), error) {
+	preparer, ok := e.inner.(interface {
+		PrepareCompaction(context.Context, []agentcore.Message, string) ([]agentcore.Message, int64, func(), error)
+	})
+	if !ok {
+		return nil, 0, nil, fmt.Errorf("context engine requires coordinated SDK prepared-compaction support")
+	}
+	var publish func()
+	result, cut, err := e.compress(ctx, msgs, focus, true, func(ctx context.Context, messages []agentcore.Message, focus string) ([]agentcore.Message, int64, error) {
+		result, cut, commit, err := preparer.PrepareCompaction(ctx, messages, focus)
+		publish = commit
+		return result, cut, err
+	})
+	return result, cut, publish, err
+}
+
+func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.Message, focusTopic string, strict bool,
+	compact func(context.Context, []agentcore.Message, string) ([]agentcore.Message, int64, error),
+) ([]agentcore.Message, int64, error) {
 	// Auto-detect current task from the latest user instruction when no topic specified.
 	if focusTopic == "" {
 		focusTopic = extractLastUserInstruction(msgs)
@@ -178,7 +197,7 @@ func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.M
 	if e.memoryFlusher != nil {
 		if flushErr := e.memoryFlusher.FlushToMemory(ctx, microResult, focusTopic); flushErr != nil {
 			// Flush failure is non-fatal — log and continue.
-			_ = flushErr
+			slog.Warn("flush memory before compaction", "error", flushErr)
 		}
 	}
 
@@ -200,7 +219,9 @@ func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.M
 	var result []agentcore.Message
 	var cut int64
 	var err error
-	if strict {
+	if compact != nil {
+		result, cut, err = compact(ctx, microResult, focusTopic)
+	} else if strict {
 		compactor, ok := e.inner.(interface {
 			CompressForTransition(context.Context, []agentcore.Message, string) ([]agentcore.Message, int64, error)
 		})

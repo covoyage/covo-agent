@@ -42,6 +42,9 @@ func (m *errorRecoveryMiddleware) Complete(ctx context.Context, req *agentcore.P
 		if err == nil {
 			return resp, nil
 		}
+		if unsafe, supported := any(resp).(interface{ ModelRetryUnsafe() bool }); supported && unsafe.ModelRetryUnsafe() {
+			return resp, err
+		}
 
 		ce := recovery.ClassifyError(err, 0, m.ca.providerName, m.ca.model)
 
