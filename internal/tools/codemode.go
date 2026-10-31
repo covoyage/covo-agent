@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/codemode"
+	"github.com/covoyage/covo-agent/internal/toolbinding"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -81,12 +82,9 @@ func BuildRunCodeToolWithRegistry(agent *agentcore.Agent) *agentcore.Tool {
 			}
 
 			// Build tool info list from the agent's registry
-			names := agent.ToolNames()
-			defs := make([]agentcore.ToolDefinition, 0, len(names))
-			for _, name := range names {
-				if t, ok := agent.GetTool(name); ok {
-					defs = append(defs, t.Definition())
-				}
+			defs, err := toolbinding.Definitions(runCtx, agent)
+			if err != nil {
+				return nil, err
 			}
 			tools := codemode.ToolsFromDefinitions(defs)
 
@@ -136,8 +134,8 @@ func nestedRunCodeExecutor(agent *agentcore.Agent) func(context.Context, string,
 		if agent == nil {
 			return nil, fmt.Errorf("agent not ready")
 		}
-		if _, ok := agent.GetTool(name); !ok {
-			return nil, fmt.Errorf("tool %q not found", name)
+		if _, ok := toolbinding.Get(ctx, agent, name); !ok {
+			return nil, fmt.Errorf("tool %q is unavailable or its registration changed; review it in the next model step", name)
 		}
 		// InvokeTool runs the same before/after hooks, plan gate, and
 		// approval path as a model-issued call. Do not call Func directly.

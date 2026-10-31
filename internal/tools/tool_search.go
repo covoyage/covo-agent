@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/covoyage/covo-agent/internal/toolbinding"
 	"github.com/covoyage/covo-agent/internal/toolset"
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -67,12 +68,12 @@ func toolVisible(ctx context.Context, name string, filters []toolVisibilityFilte
 }
 
 func buildToolSearchTool(getToolDefs func() []agentcore.ToolDefinition, filters ...toolVisibilityFilter) *agentcore.Tool {
-	return buildToolSearchToolWithCatalog(func() ([]toolSearchDefinition, error) {
+	return buildToolSearchToolWithCatalog(func(context.Context) ([]toolSearchDefinition, error) {
 		return toolSearchDefinitions(getToolDefs()), nil
 	}, filters...)
 }
 
-func buildToolSearchToolWithCatalog(getCatalog func() ([]toolSearchDefinition, error), filters ...toolVisibilityFilter) *agentcore.Tool {
+func buildToolSearchToolWithCatalog(getCatalog func(context.Context) ([]toolSearchDefinition, error), filters ...toolVisibilityFilter) *agentcore.Tool {
 	cache := &toolSearchCache{}
 	return &agentcore.Tool{
 		Name: "tool_search",
@@ -128,7 +129,7 @@ func buildToolSearchToolWithCatalog(getCatalog func() ([]toolSearchDefinition, e
 				params.Limit = 50
 			}
 
-			definitions, err := getCatalog()
+			definitions, err := getCatalog(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -189,12 +190,12 @@ func toolSearchSchemaText(schema map[string]any) []string {
 }
 
 func buildToolDescribeTool(getToolDefs func() []agentcore.ToolDefinition, filters ...toolVisibilityFilter) *agentcore.Tool {
-	return buildToolDescribeToolWithCatalog(func() ([]toolSearchDefinition, error) {
+	return buildToolDescribeToolWithCatalog(func(context.Context) ([]toolSearchDefinition, error) {
 		return toolSearchDefinitions(getToolDefs()), nil
 	}, filters...)
 }
 
-func buildToolDescribeToolWithCatalog(getCatalog func() ([]toolSearchDefinition, error), filters ...toolVisibilityFilter) *agentcore.Tool {
+func buildToolDescribeToolWithCatalog(getCatalog func(context.Context) ([]toolSearchDefinition, error), filters ...toolVisibilityFilter) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "tool_describe",
 		Description: strings.Join([]string{
@@ -229,7 +230,7 @@ func buildToolDescribeToolWithCatalog(getCatalog func() ([]toolSearchDefinition,
 				return nil, err
 			}
 
-			toolDefs, err := getCatalog()
+			toolDefs, err := getCatalog(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -262,16 +263,14 @@ func buildToolDescribeToolWithCatalog(getCatalog func() ([]toolSearchDefinition,
 	}
 }
 
-func (e *Extension) toolDiscoveryCatalog(agent *agentcore.Agent) ([]toolSearchDefinition, error) {
-	var definitions []agentcore.ToolDefinition
+func (e *Extension) toolDiscoveryCatalog(ctx context.Context, agent *agentcore.Agent) ([]toolSearchDefinition, error) {
+	definitions, err := toolbinding.Definitions(ctx, agent)
+	if err != nil {
+		return nil, err
+	}
 	registered := make(map[string]bool)
-	for _, name := range agent.ToolNames() {
-		registered[name] = true
-		if tool, ok := agent.GetTool(name); ok {
-			definitions = append(definitions, agentcore.ToolDefinition{
-				Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters, SearchTerms: tool.Tags,
-			})
-		}
+	for _, definition := range definitions {
+		registered[definition.Name] = true
 	}
 	entries := toolSearchDefinitions(hideCyberOnlyTools(definitions, e.cyberMode))
 	if !registered["mcp"] {
@@ -305,7 +304,7 @@ func buildToolCallToolWithReview(agent *agentcore.Agent, checkSchema func(string
 	return buildToolCallToolWithCatalog(agent, checkSchema, nil, nil, filters...)
 }
 
-func buildToolCallToolWithCatalog(agent *agentcore.Agent, checkSchema func(string, map[string]any) string, getCatalog func() ([]toolSearchDefinition, error), review *toolSchemaReview, filters ...toolVisibilityFilter) *agentcore.Tool {
+func buildToolCallToolWithCatalog(agent *agentcore.Agent, checkSchema func(string, map[string]any) string, getCatalog func(context.Context) ([]toolSearchDefinition, error), review *toolSchemaReview, filters ...toolVisibilityFilter) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "tool_call",
 		Description: strings.Join([]string{
@@ -355,14 +354,18 @@ func buildToolCallToolWithCatalog(agent *agentcore.Agent, checkSchema func(strin
 				}, nil
 			}
 			var names []string
-			for _, name := range agent.ToolNames() {
-				if !isDiscoveryTool(name) && toolVisible(ctx, name, filters) {
-					names = append(names, name)
+			local, err := toolbinding.Definitions(ctx, agent)
+			if err != nil {
+				return nil, err
+			}
+			for _, definition := range local {
+				if !isDiscoveryTool(definition.Name) && toolVisible(ctx, definition.Name, filters) {
+					names = append(names, definition.Name)
 				}
 			}
 			var remote map[string]toolSearchDefinition
 			if getCatalog != nil {
-				definitions, err := getCatalog()
+				definitions, err := getCatalog(ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -433,9 +436,9 @@ func buildToolCallToolWithCatalog(agent *agentcore.Agent, checkSchema func(strin
 				}
 				return map[string]any{"status": "ok", "tool": name, "result": text}, nil
 			}
-			target, ok := agent.GetTool(params.Name)
+			target, ok := toolbinding.Get(ctx, agent, params.Name)
 			if !ok {
-				return map[string]any{"status": "unavailable", "error": "tool was removed; search again"}, nil
+				return map[string]any{"status": "unavailable", "error": "tool is unavailable or its registration changed; review it in the next model step"}, nil
 			}
 			if status := checkSchema(params.Name, target.Parameters); status != "" {
 				return map[string]any{

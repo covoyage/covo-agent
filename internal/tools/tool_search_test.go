@@ -1217,14 +1217,15 @@ func TestToolDiscoveryMCPCatalogIsolationAndNames(t *testing.T) {
 	t.Cleanup(agent.Close)
 	agent.RegisterTools(buildMCPTool(store))
 	review := &toolSchemaReview{}
-	search := buildToolSearchToolWithCatalog(store.discoveryCatalog)
+	getCatalog := func(context.Context) ([]toolSearchDefinition, error) { return store.discoveryCatalog() }
+	search := buildToolSearchToolWithCatalog(getCatalog)
 	out, err := search.Func(context.Background(), json.RawMessage(`{"query":"select:mcp__inventory__read__stock"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	retainDiscoveryResult(t, agent, "tool_search", out)
 	review.replace(agent.State().Messages())
-	bridge := buildToolCallToolWithCatalog(agent, review.check, store.discoveryCatalog, review)
+	bridge := buildToolCallToolWithCatalog(agent, review.check, getCatalog, review)
 	result, err := bridge.Func(context.Background(), json.RawMessage(`{"name":"mcp__inventory__read__stock","arguments":{"id":1}}`))
 	if err != nil || result.(map[string]any)["status"] != "ok" || client.tool != "read__stock" {
 		t.Fatalf("double-underscore tool misrouted: %#v, %v, target=%q", result, err, client.tool)
@@ -1249,7 +1250,7 @@ func TestToolDiscoveryMCPCatalogIsolationAndNames(t *testing.T) {
 	wait.Wait()
 	extension := &Extension{mcpStore: store}
 	agent.RegisterTools(&agentcore.Tool{Name: "mcp__inventory__read__stock", Parameters: map[string]any{"type": "object"}})
-	entries, err := extension.toolDiscoveryCatalog(agent)
+	entries, err := extension.toolDiscoveryCatalog(context.Background(), agent)
 	if err != nil {
 		t.Fatal(err)
 	}

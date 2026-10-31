@@ -47,10 +47,27 @@ func BuildAppendFileTool() *agentcore.Tool {
 			params.FilePath = resolveReadPath(params.FilePath, "")
 
 			dir := filepath.Dir(params.FilePath)
+			before, err := CheckCurrentFileVersion(ctx, params.FilePath)
+			if err != nil {
+				return nil, err
+			}
+			var original []byte
+			if before.Exists {
+				original, err = os.ReadFile(params.FilePath)
+				if err != nil {
+					return nil, err
+				}
+				if BytesVersion(original) != before {
+					return nil, fmt.Errorf("file changed before append; reread %s", params.FilePath)
+				}
+			}
 			if err := os.MkdirAll(dir, 0755); err != nil {
 				return nil, fmt.Errorf("create directory: %w", err)
 			}
 
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			f, err := os.OpenFile(params.FilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 			if err != nil {
 				return nil, fmt.Errorf("open file: %w", err)
@@ -59,8 +76,14 @@ func BuildAppendFileTool() *agentcore.Tool {
 
 			n, err := f.WriteString(params.Content)
 			if err != nil {
+				InvalidateFileVersions(ctx, []string{params.FilePath})
 				return nil, fmt.Errorf("append: %w", err)
 			}
+			if err := f.Close(); err != nil {
+				InvalidateFileVersions(ctx, []string{params.FilePath})
+				return nil, err
+			}
+			CommitFileVersion(ctx, params.FilePath, BytesVersion(append(original, []byte(params.Content)...)))
 			notifyAfterWrite(params.FilePath, "append_file", "")
 
 			return &agentcore.DualToolOutput{

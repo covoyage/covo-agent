@@ -371,7 +371,7 @@ func (a *streamAccumulator) add(d agentcore.StreamDelta) {
 		a.content.WriteString(d.Content)
 	}
 	if d.Usage != nil {
-		a.usage = *d.Usage
+		a.usage.Merge(*d.Usage)
 	}
 	if d.FinishReason != "" {
 		a.finish = d.FinishReason

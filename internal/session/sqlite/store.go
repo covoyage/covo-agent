@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,9 +24,10 @@ import (
 //   - Session-level queries (list, delete, rename)
 //   - Foundation for FTS5 full-text search
 type Store struct {
-	mu  sync.RWMutex
-	db  *sql.DB
-	dir string
+	mu          sync.RWMutex
+	db          *sql.DB
+	dir         string
+	formatGated bool
 
 	// ftsLegacy is set when the messages_fts index predates the trigram
 	// tokenizer and is too large to rebuild at open time. CJK queries then
@@ -37,12 +39,16 @@ type Store struct {
 // synchronously at open time. The measured rebuild rate is ~560 rows/s on a
 // large store, so 2000 rows bounds the one-time migration to a few seconds.
 var ftsSyncMigrateMaxRowid int64 = 2000
+var fts5TableDefinition = regexp.MustCompile(`(?i)^CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\s*\(`)
 
 // NewStore opens (or creates) a SQLite database at the given directory.
 func NewStore(dir string) (*Store, error) {
 	// Use NFS-safe DSN: detects network filesystems and uses TRUNCATE
 	// journal mode + per-host database files to prevent corruption.
 	dsn := sqlitefs.BuildDSN(dir)
+	if err := preflightSessionDatabase(dsn); err != nil {
+		return nil, fmt.Errorf("check session database at %q: %w", sqlitefs.EffectiveDBPath(dir), err)
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -57,7 +63,7 @@ func NewStore(dir string) (*Store, error) {
 	}
 	if err := s.migrate(); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+		return nil, fmt.Errorf("migrate session database at %q: %w", sqlitefs.EffectiveDBPath(dir), err)
 	}
 	return s, nil
 }
@@ -102,6 +108,7 @@ const sessionSchema = `
 			tool_name   TEXT DEFAULT '',
 			tool_call_id TEXT DEFAULT '',
 			tool_calls  TEXT DEFAULT '[]',
+			payload_json TEXT,
 			token_count INTEGER DEFAULT 0,
 			created_at  INTEGER DEFAULT (unixepoch())
 		);
@@ -151,20 +158,36 @@ const sessionSchema = `
 	`
 
 func (s *Store) migrate() error {
+	var legacyFTS bool
 	if err := s.writeTx(context.Background(), func(tx *sql.Tx) error {
+		legacy, err := checkSessionCompatibility(tx)
+		if err != nil {
+			return err
+		}
 		if err := repairSessionColumns(tx); err != nil {
 			return err
 		}
-		_, err := tx.Exec(sessionSchema)
-		return err
+		if _, err := tx.Exec(sessionSchema); err != nil {
+			return err
+		}
+		legacyFTS, err = migrateFTSTrigram(tx)
+		if err != nil {
+			return fmt.Errorf("migrate fts to trigram: %w", err)
+		}
+		if legacy {
+			if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, sessionFormatVersion); err != nil {
+				return fmt.Errorf("stamp session format version: %w", err)
+			}
+			if _, err := tx.Exec(fmt.Sprintf(`PRAGMA application_id = %d`, sessionApplicationID)); err != nil {
+				return fmt.Errorf("stamp session database identity: %w", err)
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-
-	if err := s.migrateFTSTrigram(); err != nil {
-		return fmt.Errorf("migrate fts to trigram: %w", err)
-	}
-
+	s.ftsLegacy = legacyFTS
+	s.formatGated = true
 	return nil
 }
 
@@ -177,31 +200,33 @@ func (s *Store) migrate() error {
 // store), so it must stay off the startup critical path for large databases:
 // legacy stores above ftsSyncMigrateMaxRowid keep their unicode61 index and
 // SearchSessions routes CJK terms through a LIKE scan instead (see ftsLegacy).
-func (s *Store) migrateFTSTrigram() error {
-	var createSQL string
-	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&createSQL)
-	if err == sql.ErrNoRows {
-		return nil // no FTS table yet; migrate() will create it with trigram
-	}
+func migrateFTSTrigram(tx *sql.Tx) (bool, error) {
+	var kind, createSQL string
+	err := tx.QueryRow(`SELECT type,sql FROM sqlite_master WHERE name='messages_fts' COLLATE NOCASE`).Scan(&kind, &createSQL)
 	if err != nil {
-		return err
+		return false, err
 	}
+	if err := validateSessionFTS(kind, createSQL); err != nil {
+		return false, err
+	}
+
 	if strings.Contains(createSQL, "trigram") {
-		return nil // already on trigram
+		return false, nil // already on trigram
 	}
 
 	var maxRowid int64
-	_ = s.db.QueryRow(`SELECT COALESCE(MAX(rowid), 0) FROM messages`).Scan(&maxRowid)
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(rowid), 0) FROM messages`).Scan(&maxRowid); err != nil {
+		return false, err
+	}
 	if maxRowid > ftsSyncMigrateMaxRowid {
 		// Too large to rebuild inline: keep serving the legacy index. CJK
 		// queries degrade to substring LIKE scans until the index is rebuilt.
-		s.ftsLegacy = true
 		slog.Debug("fts: legacy unicode61 index kept (too large for inline trigram rebuild)",
 			"max_rowid", maxRowid, "threshold", ftsSyncMigrateMaxRowid)
-		return nil
+		return true, nil
 	}
 
-	return s.writeTx(context.Background(), func(tx *sql.Tx) error {
+	rebuild := func() error {
 		// Dropping the table also drops its triggers; migrate() recreates them
 		// with IF NOT EXISTS on the next open, but recreate them here so the
 		// store stays consistent within this migration.
@@ -246,12 +271,20 @@ func (s *Store) migrateFTSTrigram() error {
 			}
 		}
 		return nil
-	})
+	}
+	return false, rebuild()
 }
 
 // ---------------------------------------------------------------------------
 // agentcore.Store implementation
 // ---------------------------------------------------------------------------
+
+func validateSessionFTS(kind, createSQL string) error {
+	if kind != "table" || !fts5TableDefinition.MatchString(strings.ReplaceAll(createSQL, "\n", " ")) {
+		return compatibilityError("messages_fts is not a recognized FTS5 index")
+	}
+	return nil
+}
 
 // Save persists a full state snapshot for a session.
 func (s *Store) Save(ctx context.Context, key string, snap agentcore.StateSnapshot) error {
@@ -318,7 +351,7 @@ func (s *Store) Load(ctx context.Context, key string) (agentcore.StateSnapshot, 
 
 	// Load messages ordered by seq
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, role, content, tool_name, tool_call_id, tool_calls, token_count
+		SELECT seq, role, content, tool_name, tool_call_id, tool_calls, token_count,payload_json
 		FROM messages WHERE session_id = ? ORDER BY seq
 	`, key)
 	if err != nil {
@@ -331,10 +364,24 @@ func (s *Store) Load(ctx context.Context, key string) (agentcore.StateSnapshot, 
 		var seq int64
 		var tcStr string
 		var tokenCount int64
-		if err := rows.Scan(&seq, &m.Role, &m.Content, &m.Name, &m.ToolCallID, &tcStr, &tokenCount); err != nil {
+		var payload sql.NullString
+		if err := rows.Scan(&seq, &m.Role, &m.Content, &m.Name, &m.ToolCallID, &tcStr, &tokenCount, &payload); err != nil {
 			return snap, fmt.Errorf("scan message: %w", err)
 		}
 		json.Unmarshal([]byte(tcStr), &m.ToolCalls)
+		if payload.Valid {
+			var full agentcore.Message
+			if err := json.Unmarshal([]byte(payload.String), &full); err != nil {
+				return snap, fmt.Errorf("decode transition message %d: %w", seq, err)
+			}
+			if err := json.Unmarshal([]byte(tcStr), &m.ToolCalls); err != nil {
+				return snap, fmt.Errorf("decode indexed transition tool calls %d: %w", seq, err)
+			}
+			if full.Role != m.Role || full.Content != m.Content || full.Name != m.Name || full.ToolCallID != m.ToolCallID || !slices.Equal(full.ToolCalls, m.ToolCalls) {
+				return snap, fmt.Errorf("transition message %d disagrees with indexed fields", seq)
+			}
+			m = full
+		}
 
 		snap.Messages = append(snap.Messages, m)
 	}
@@ -462,8 +509,8 @@ func (s *Store) SetSummary(ctx context.Context, sessionID, summary string) error
 // CopyMessages copies all messages from source session to destination session.
 func (s *Store) CopyMessages(ctx context.Context, srcID, dstID string) error {
 	return s.execWrite(ctx, `
-		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
-		SELECT ?, seq, role, content, tool_name, tool_call_id, tool_calls, token_count
+		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count,payload_json)
+		SELECT ?, seq, role, content, tool_name, tool_call_id, tool_calls, token_count,payload_json
 		FROM messages WHERE session_id = ?
 		ORDER BY seq
 	`, dstID, srcID)

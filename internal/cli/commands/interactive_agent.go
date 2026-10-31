@@ -1,8 +1,11 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
 
@@ -10,6 +13,7 @@ import (
 	runtimeapp "github.com/covoyage/covo-agent/internal/app"
 	"github.com/covoyage/covo-agent/internal/cli"
 	"github.com/covoyage/covo-agent/internal/cli/commands/shared"
+	sessiondb "github.com/covoyage/covo-agent/internal/session/sqlite"
 )
 
 // prepareAgent applies session-wide wiring (permission checking, YOLO mode)
@@ -68,8 +72,28 @@ func (s *interactiveSession) createSideAgent(m agent.AgentMode) *agent.CovoAgent
 }
 
 func (s *interactiveSession) replaceAgent(request runtimeapp.AgentRequest, preserveState bool) (*agent.CovoAgent, error) {
-	replacement, err := s.agentRuntime.Replace(request, preserveState)
+	s.turnMu.Lock()
+	if s.turnClosed || s.turnActive != nil || !s.busy.CompareAndSwap(false, true) {
+		s.turnMu.Unlock()
+		return nil, fmt.Errorf("agent is busy; stop the current run before switching")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	handle := &cancel
+	s.cancelRun.Store(handle)
+	s.turnMu.Unlock()
+	defer func() {
+		cancel()
+		s.turnMu.Lock()
+		s.cancelRun.CompareAndSwap(handle, nil)
+		s.busy.Store(false)
+		s.turnMu.Unlock()
+	}()
+	replacement, err := s.agentRuntime.ReplaceContext(ctx, request, preserveState)
 	if err != nil {
+		if errors.Is(err, sessiondb.ErrWriteOutcomeUnknown) {
+			s.invalidateAutomaticWork()
+		}
+		loadUIBus().PrintError(err)
 		return nil, err
 	}
 	return replacement.Agent, nil
@@ -77,6 +101,7 @@ func (s *interactiveSession) replaceAgent(request runtimeapp.AgentRequest, prese
 
 func (s *interactiveSession) switchToMode(newMode agent.AgentMode) {
 	_, err := s.replaceAgent(s.requestFor(newMode, s.llm, s.providerType, s.model), true)
+	defer s.continueAfterModelChange()
 	if err != nil {
 		log.Printf("replace agent: %v", err)
 		return
@@ -96,11 +121,13 @@ func (s *interactiveSession) switchToMode(newMode agent.AgentMode) {
 
 func (s *interactiveSession) switchModel(newModel string) {
 	_, err := s.replaceAgent(s.requestFor(s.mode, s.llm, s.providerType, newModel), true)
+	defer s.continueAfterModelChange()
 	if err != nil {
 		log.Printf("replace agent: %v", err)
 		return
 	}
 	s.model = newModel
+	s.modelContextLen = shared.ResolveModelContextLength(s.cfg, s.providerType, newModel)
 	s.cfg.Model = newModel
 	if err := cli.SaveConfig(s.cfg); err != nil {
 		log.Printf("save config: %v", err)
@@ -126,12 +153,14 @@ func (s *interactiveSession) switchProviderModel(newProvider, newModel string) e
 
 	normalizedProvider := cli.ProviderName(newProvider)
 	_, err = s.replaceAgent(s.requestFor(s.mode, newLLM, normalizedProvider, newModel), true)
+	defer s.continueAfterModelChange()
 	if err != nil {
 		return fmt.Errorf("create agent for provider %s: %w", normalizedProvider, err)
 	}
 	s.providerType = normalizedProvider
 	s.model = newModel
 	s.cfg.Provider = s.providerType
+	s.modelContextLen = shared.ResolveModelContextLength(s.cfg, s.providerType, newModel)
 	s.cfg.Model = s.model
 	if err := cli.SaveConfig(s.cfg); err != nil {
 		log.Printf("save config: %v", err)
@@ -145,4 +174,13 @@ func (s *interactiveSession) switchProviderModel(newProvider, newModel string) e
 
 func (s *interactiveSession) switchProvider(newProvider string) error {
 	return s.switchProviderModel(newProvider, cli.DefaultModel(newProvider))
+}
+
+func (s *interactiveSession) continueAfterModelChange() {
+	s.turnMu.Lock()
+	idle := !s.busy.Load() && s.turnActive == nil && !s.turnClosed
+	s.turnMu.Unlock()
+	if idle {
+		s.continueAfterTurn(context.Background())
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/covoyage/covo-agent/internal/contextdata"
 	"github.com/covoyage/covo-agent/internal/rollout"
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -134,6 +135,14 @@ func (e *EnhancedContextEngine) ShouldCompact(msgs []agentcore.Message, toolDefs
 }
 
 func (e *EnhancedContextEngine) Compress(ctx context.Context, msgs []agentcore.Message, focusTopic string) ([]agentcore.Message, int64, error) {
+	return e.compress(ctx, msgs, focusTopic, false)
+}
+
+func (e *EnhancedContextEngine) CompressForTransition(ctx context.Context, msgs []agentcore.Message, focusTopic string) ([]agentcore.Message, int64, error) {
+	return e.compress(ctx, msgs, focusTopic, true)
+}
+
+func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.Message, focusTopic string, strict bool) ([]agentcore.Message, int64, error) {
 	// Auto-detect current task from the latest user instruction when no topic specified.
 	if focusTopic == "" {
 		focusTopic = extractLastUserInstruction(msgs)
@@ -188,7 +197,20 @@ func (e *EnhancedContextEngine) Compress(ctx context.Context, msgs []agentcore.M
 	// Annotate the context so the rollout recorder can name the summarization
 	// LLM call as "compression" rather than generic "aux".
 	ctx = rollout.WithInteractionKind(ctx, "compression")
-	result, cut, err := e.inner.Compress(ctx, microResult, focusTopic)
+	var result []agentcore.Message
+	var cut int64
+	var err error
+	if strict {
+		compactor, ok := e.inner.(interface {
+			CompressForTransition(context.Context, []agentcore.Message, string) ([]agentcore.Message, int64, error)
+		})
+		if !ok {
+			return nil, 0, fmt.Errorf("model transition requires a covonaut SDK with strict compaction support")
+		}
+		result, cut, err = compactor.CompressForTransition(ctx, microResult, focusTopic)
+	} else {
+		result, cut, err = e.inner.Compress(ctx, microResult, focusTopic)
+	}
 	if err != nil {
 		return result, cut, err
 	}
@@ -274,7 +296,8 @@ func (e *EnhancedContextEngine) injectRecalledMemory(msgs []agentcore.Message, r
 // for compaction, truncated to a reasonable length. Returns "" if not found.
 func extractLastUserInstruction(msgs []agentcore.Message) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == agentcore.RoleUser && msgs[i].Type != agentcore.MessageTypeCompactionSummary {
+		if msgs[i].Role == agentcore.RoleUser && msgs[i].Type == agentcore.MessageTypeStandard &&
+			!contextdata.IsSource(msgs[i].Name) {
 			content := strings.TrimSpace(msgs[i].Content)
 			const maxLen = 200
 			content = truncateRunes(content, maxLen, "…")

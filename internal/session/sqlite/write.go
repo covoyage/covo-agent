@@ -70,6 +70,11 @@ func (s *Store) writeTx(ctx context.Context, write func(*sql.Tx) error) error {
 	}
 	defer tx.Rollback()
 
+	if s.formatGated {
+		if err := requireCurrentSessionFormat(tx); err != nil {
+			return err
+		}
+	}
 	if err := write(tx); err != nil {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
 			return errors.Join(err, fmt.Errorf("rollback write: %w", rollbackErr))

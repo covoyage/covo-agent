@@ -7,46 +7,69 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	acplib "github.com/covoyage/covonaut/acp"
 	"github.com/covoyage/covonaut/agentcore"
 
 	"github.com/covoyage/covo-agent/internal/agent"
+	runtimeapp "github.com/covoyage/covo-agent/internal/app"
 	"github.com/covoyage/covo-agent/internal/cli"
 	"github.com/covoyage/covo-agent/internal/cli/commands/shared"
 )
 
 type covoAgentInstance struct {
-	agent *agent.CovoAgent
+	runtime    *runtimeapp.AgentRuntime
+	config     *cli.Config
+	busy       atomic.Bool
+	mu         sync.Mutex
+	permission func(context.Context, string, []byte) bool
+	fileSystem acplib.ACPFileSystem
 }
 
 func (a *covoAgentInstance) Run(ctx context.Context, input string) (string, error) {
-	return a.agent.Run(ctx, input)
+	if !a.busy.CompareAndSwap(false, true) {
+		return "", fmt.Errorf("ACP session is busy; stop the current operation before continuing")
+	}
+	defer a.busy.Store(false)
+	return a.runtime.Current().Run(ctx, input)
 }
 
 func (a *covoAgentInstance) Core() *agentcore.Agent {
-	return a.agent.Core()
+	return a.runtime.Core()
 }
 
+func (a *covoAgentInstance) Close() { a.runtime.Close() }
+
 func (a *covoAgentInstance) Model() string {
-	return a.agent.Config().Model
+	return a.runtime.Current().Config().Model
 }
 
 func (a *covoAgentInstance) Mode() string {
-	return string(a.agent.Mode())
+	return string(a.runtime.Current().Mode())
 }
 
 func (a *covoAgentInstance) Rebuild(mode, model string) error {
-	if cfg, err := cli.LoadConfig(); err == nil {
-		shared.RegisterCustomModes(cfg)
+	return a.RebuildContext(context.Background(), mode, model)
+}
+
+func (a *covoAgentInstance) RebuildContext(ctx context.Context, mode, model string) error {
+	if !a.busy.CompareAndSwap(false, true) {
+		return fmt.Errorf("ACP session is running; stop the current run before switching")
 	}
+	defer a.busy.Store(false)
 	agentMode, err := agent.RequireMode(mode)
 	if err != nil {
 		return err
 	}
-	cfg := a.agent.Config()
-	return a.agent.Rebuild(agentMode, cfg.Provider, a.agent.ProviderName(), model, a.agent.WorkDir(), a.agent.HomeDir())
+	current := a.runtime.Current()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	_, err = a.runtime.ReplaceContext(ctx, runtimeapp.AgentRequest{Mode: agentMode, Provider: current.BaseConfig().Provider, ProviderName: current.ProviderName(), Model: model,
+		ContextLength: shared.ResolveModelContextLength(a.config, current.ProviderName(), model)}, true)
+	return err
 }
 
 // SetPermissionRequester implements acplib.PermissionAware: it bridges the
@@ -54,15 +77,37 @@ func (a *covoAgentInstance) Rebuild(mode, model string) error {
 // receives (toolCallID, name, rawInput); covo-agent's checker only has
 // (ctx, name, args), so toolCallID is passed empty.
 func (a *covoAgentInstance) SetPermissionRequester(fn func(toolCallID, name string, rawInput any) bool) {
-	a.agent.SetPermissionChecker(func(ctx context.Context, toolName string, args []byte) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.permission = func(ctx context.Context, toolName string, args []byte) bool {
 		return fn("", toolName, json.RawMessage(args))
-	})
+	}
+	a.runtime.Current().SetPermissionChecker(a.permission)
 }
 
 // SetFileSystem implements acplib.FileSystemAware: it routes the agent's file
 // read/write tools through the editor's filesystem (seeing unsaved buffers).
 func (a *covoAgentInstance) SetFileSystem(fs acplib.ACPFileSystem) {
-	a.agent.SetFileBackend(fs)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fileSystem = fs
+	a.runtime.Current().SetFileBackend(fs)
+}
+
+func newCovoAgentInstance(ca *agent.CovoAgent, config *cli.Config) *covoAgentInstance {
+	instance := &covoAgentInstance{config: config}
+	instance.runtime = runtimeapp.NewAgentRuntime(runtimeapp.NewAgentFactory(ca.BaseConfig(), nil), ca)
+	instance.runtime.SetPrepare(func(candidate *agent.CovoAgent) {
+		instance.mu.Lock()
+		defer instance.mu.Unlock()
+		if instance.permission != nil {
+			candidate.SetPermissionChecker(instance.permission)
+		}
+		if instance.fileSystem != nil {
+			candidate.SetFileBackend(instance.fileSystem)
+		}
+	})
+	return instance
 }
 
 type covoAgentFactory struct {
@@ -108,6 +153,7 @@ func (f *covoAgentFactory) CreateAgent(ctx context.Context, sessionID, cwd, mode
 		Provider:                 llm,
 		ProviderName:             providerType,
 		Model:                    model,
+		ModelContextLength:       shared.ResolveModelContextLength(cfg, providerType, model),
 		WorkingDir:               cwd,
 		HomeDir:                  f.homeDir,
 		Logger:                   f.logger,
@@ -122,8 +168,28 @@ func (f *covoAgentFactory) CreateAgent(ctx context.Context, sessionID, cwd, mode
 	if err != nil {
 		return nil, fmt.Errorf("create agent: %w", err)
 	}
+	if sessionID != "" {
+		exists, err := ca.SessionManager().Store().Has(ctx, sessionID)
+		if err != nil {
+			ca.Close()
+			return nil, fmt.Errorf("check ACP session history: %w", err)
+		}
+		if err := ca.SessionManager().EnsureSessionRow(ctx, sessionID, cwd); err != nil {
+			ca.Close()
+			return nil, err
+		}
+		ca.SessionManager().SetCurrentSessionID(sessionID)
+		if exists {
+			snapshot, err := ca.SessionManager().LoadSession(ctx, sessionID)
+			if err != nil {
+				ca.Close()
+				return nil, fmt.Errorf("restore ACP session history: %w", err)
+			}
+			ca.State().Restore(snapshot)
+		}
+	}
 
-	return &covoAgentInstance{agent: ca}, nil
+	return newCovoAgentInstance(ca, cfg), nil
 }
 
 func (f *covoAgentFactory) DefaultModel() string {

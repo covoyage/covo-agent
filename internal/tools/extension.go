@@ -552,14 +552,14 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 		toolswarm.BuildSwarmOrchestrateTool(e.swarmOrch),
 		buildSecretsTool(e.secretsStore),
 		// Batch 7: tool_search, tool_describe, tool_call
-		buildToolSearchToolWithCatalog(func() ([]toolSearchDefinition, error) {
-			return e.toolDiscoveryCatalog(agent)
+		buildToolSearchToolWithCatalog(func(ctx context.Context) ([]toolSearchDefinition, error) {
+			return e.toolDiscoveryCatalog(ctx, agent)
 		}, cyberVisibility, discoveryVisibility),
-		buildToolDescribeToolWithCatalog(func() ([]toolSearchDefinition, error) {
-			return e.toolDiscoveryCatalog(agent)
+		buildToolDescribeToolWithCatalog(func(ctx context.Context) ([]toolSearchDefinition, error) {
+			return e.toolDiscoveryCatalog(ctx, agent)
 		}, cyberVisibility, discoveryVisibility),
-		buildToolCallToolWithCatalog(agent, e.toolReview.check, func() ([]toolSearchDefinition, error) {
-			return e.toolDiscoveryCatalog(agent)
+		buildToolCallToolWithCatalog(agent, e.toolReview.check, func(ctx context.Context) ([]toolSearchDefinition, error) {
+			return e.toolDiscoveryCatalog(ctx, agent)
 		}, e.toolReview, cyberVisibility, discoveryVisibility),
 		// Batch 8: apply_patch
 		fileops.BuildApplyPatchTool(e.workDir),

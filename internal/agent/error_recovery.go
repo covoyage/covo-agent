@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/agent/recovery"
+	"github.com/covoyage/covo-agent/internal/rollout"
 	"github.com/covoyage/covo-agent/internal/telemetry"
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -57,6 +58,9 @@ func (m *errorRecoveryMiddleware) Complete(ctx context.Context, req *agentcore.P
 
 		// Context overflow: compact and retry.
 		if ce.ShouldCompress {
+			if kind, ok := rollout.InteractionKindFromContext(ctx); ok && kind == "compression" {
+				return nil, err
+			}
 			_, ev := telemetry.StartEvent(ctx, "recovery", "compact",
 				agentcore.Attr("error", err.Error()),
 			)

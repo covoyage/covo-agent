@@ -57,23 +57,73 @@ func (m *costTrackingMiddleware) Complete(ctx context.Context, req *agentcore.Pr
 }
 
 func (m *costTrackingMiddleware) Stream(ctx context.Context, req *agentcore.ProviderRequest) (<-chan agentcore.StreamDelta, error) {
-	stream, err := m.inner.Stream(ctx, req)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	started := false
+	defer func() {
+		if !started {
+			cancel()
+		}
+	}()
+	stream, err := m.inner.Stream(streamCtx, req)
 	if err != nil {
+		cancel()
 		return stream, err
 	}
 
 	out := make(chan agentcore.StreamDelta)
+	model := req.Model
 	safego.SafeGo(func() {
 		defer close(out)
+		defer cancel()
 		var usage *agentcore.TokenUsage
-		for delta := range stream {
-			if delta.Usage != nil {
-				usage = delta.Usage
+		settled := false
+		settle := func() {
+			if !settled {
+				settled = true
+				m.recordUsage(context.WithoutCancel(ctx), model, usage)
 			}
-			out <- delta
 		}
-		m.recordUsage(ctx, req.Model, usage)
+		defer settle()
+		for {
+			if streamCtx.Err() != nil {
+				return
+			}
+			var delta agentcore.StreamDelta
+			var ok bool
+			select {
+			case <-streamCtx.Done():
+				return
+			case delta, ok = <-stream:
+			}
+			if !ok {
+				return
+			}
+			if delta.Usage != nil {
+				if usage == nil {
+					usage = &agentcore.TokenUsage{}
+				}
+				usage.Merge(*delta.Usage)
+			}
+			if delta.Err != nil {
+				cancel()
+				settle()
+				select {
+				case out <- delta:
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case out <- delta:
+			case <-streamCtx.Done():
+				return
+			}
+		}
 	}, m.logger)
+	started = true
 	return out, nil
 }
 

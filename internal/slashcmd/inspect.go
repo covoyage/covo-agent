@@ -102,6 +102,7 @@ func formatToolInspect(info agent.ToolInspect) string {
 func formatContextInspect(info agent.ContextInspect, mode string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "── Context (%s) ──\n", mode)
+	b.WriteString("prospective assembly, not proof of the last sent request\n")
 	fmt.Fprintf(&b, "mode=%s  engine=%s", info.Mode, info.Engine)
 	if info.ContextLength > 0 {
 		fmt.Fprintf(&b, "  window=%d", info.ContextLength)
@@ -114,6 +115,17 @@ func formatContextInspect(info agent.ContextInspect, mode string) string {
 		used := info.MessageTokens + int64(info.SystemTokens)
 		pct := float64(used) / float64(info.ContextLength) * 100
 		fmt.Fprintf(&b, "filled: %d / %d (%.1f%%)\n", used, info.ContextLength, pct)
+	}
+	for _, source := range info.InstructionSources {
+		fmt.Fprintf(&b, "instruction %s %q: %s; source=%d included=%d rendered=%d limit=%d bytes",
+			source.Source, source.Name, source.Status, source.OriginalBytes, source.IncludedBytes, source.RenderedBytes, source.LimitBytes)
+		if source.Reason != "" {
+			fmt.Fprintf(&b, " (%q)", source.Reason)
+		}
+		if source.Delivery != "" {
+			fmt.Fprintf(&b, " delivery=%s", source.Delivery)
+		}
+		b.WriteByte('\n')
 	}
 
 	if mode == "list" {

@@ -61,9 +61,18 @@ func TestFormatContextInspectModes(t *testing.T) {
 			{Name: "stable: identity + guidance", Tokens: 10, Present: true, Preview: "You are covo-agent\nRULES:"},
 			{Name: "repo map", Present: false, Preview: "(not injected yet; built on first Run)"},
 		},
+		InstructionSources: []agent.InstructionSourceInspect{
+			{Source: "project", Name: "AGENTS.md", Status: "omitted", OriginalBytes: 9000, LimitBytes: 8000, Reason: "rendered byte budget exhausted"},
+			{Source: "directory", Name: "sub/AGENTS.md", Status: "included", OriginalBytes: 100, IncludedBytes: 100, RenderedBytes: 180, LimitBytes: 8000, Delivery: "pending"},
+		},
 	}
 
 	list := formatContextInspect(info, "list")
+	for _, want := range []string{"prospective assembly", `project "AGENTS.md": omitted`, "source=9000 included=0 rendered=0 limit=8000 bytes", "delivery=pending"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("missing accounting %q in %s", want, list)
+		}
+	}
 	if !strings.Contains(list, "mode=code") || !strings.Contains(list, "history: 4 messages") {
 		t.Fatalf("list header missing:\n%s", list)
 	}

@@ -150,7 +150,8 @@ func TestPreparedSchemasDoNotShareVisibilityOrReview(t *testing.T) {
 	retainDiscoveryResult(t, cores[0], "tool_search", caches[0].index.search("select:"+name, 1))
 	reviews[0].replace(cores[0].State().Messages())
 	reviews[1].replace(cores[1].State().Messages())
-	bridge := buildToolCallToolWithCatalog(cores[1], reviews[1].check, stores[1].discoveryCatalog, reviews[1])
+	getCatalog := func(context.Context) ([]toolSearchDefinition, error) { return stores[1].discoveryCatalog() }
+	bridge := buildToolCallToolWithCatalog(cores[1], reviews[1].check, getCatalog, reviews[1])
 	call := func(want string) {
 		t.Helper()
 		result, err := bridge.Func(context.Background(), json.RawMessage(`{"name":"mcp__inventory__lookup","arguments":{}}`))
@@ -171,7 +172,7 @@ func TestPreparedSchemasDoNotShareVisibilityOrReview(t *testing.T) {
 		t.Fatal("shared definition redirected a call to another connection")
 	}
 	visible := false
-	search := buildToolSearchToolWithCatalog(stores[1].discoveryCatalog,
+	search := buildToolSearchToolWithCatalog(getCatalog,
 		func(context.Context, string) bool { return visible })
 	result, err := search.Func(context.Background(), json.RawMessage(`{"query":"inventory"}`))
 	if err != nil || len(result.(map[string]any)["matches"].([]map[string]any)) != 0 {

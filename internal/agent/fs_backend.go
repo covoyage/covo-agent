@@ -1,8 +1,12 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"sync/atomic"
+
+	"github.com/covoyage/covo-agent/internal/tools/fileops"
+	sdktools "github.com/covoyage/covonaut/tools"
 )
 
 // ACPFileSystem is the editor-backed filesystem an ACP client provides so the
@@ -33,6 +37,7 @@ func (localFileBackend) MkdirAll(p string, perm os.FileMode) error { return os.M
 // backend). Default is the local filesystem.
 type swappableFS struct {
 	backend atomic.Pointer[fileBackend]
+	tracker *ReadTracker
 }
 
 func newSwappableFS() *swappableFS {
@@ -44,14 +49,70 @@ func newSwappableFS() *swappableFS {
 
 func (s *swappableFS) cur() fileBackend { return *s.backend.Load() }
 
-func (s *swappableFS) set(b fileBackend) { s.backend.Store(&b) }
+func (s *swappableFS) set(b fileBackend) {
+	if s.tracker != nil {
+		s.tracker.backendMu.Lock()
+		defer s.tracker.backendMu.Unlock()
+		s.tracker.mu.Lock()
+		clear(s.tracker.read)
+		s.tracker.mu.Unlock()
+	}
+	s.backend.Store(&b)
+}
+
+func (s *swappableFS) bindTracker(tracker *ReadTracker) {
+	s.tracker = tracker
+	tracker.source = func() (any, bool) {
+		ref := s.backend.Load()
+		_, local := (*ref).(localFileBackend)
+		return ref, local
+	}
+}
+
+type pinnedReadFS struct {
+	backend fileBackend
+	ref     *fileBackend
+	tracker *ReadTracker
+	local   bool
+}
+
+func (p *pinnedReadFS) ReadFile(path string) ([]byte, error)  { return p.backend.ReadFile(path) }
+func (p *pinnedReadFS) Stat(path string) (os.FileInfo, error) { return p.backend.Stat(path) }
+func (p *pinnedReadFS) ObserveTextRead(path string, data []byte, partial bool) error {
+	if p.tracker == nil || !p.local {
+		return nil
+	}
+	return p.tracker.observeBytes(path, data, partial, p.ref)
+}
+func (s *swappableFS) SnapshotReadOperations() sdktools.ReadOperations {
+	ref := s.backend.Load()
+	_, local := (*ref).(localFileBackend)
+	return &pinnedReadFS{backend: *ref, ref: ref, tracker: s.tracker, local: local}
+}
 
 // ReadOperations
 func (s *swappableFS) ReadFile(p string) ([]byte, error)  { return s.cur().ReadFile(p) }
 func (s *swappableFS) Stat(p string) (os.FileInfo, error) { return s.cur().Stat(p) }
 
 // WriteFileOperations (ReadFile/Stat shared above)
-func (s *swappableFS) WriteFile(p string, c []byte) error        { return s.cur().WriteFile(p, c) }
+func (s *swappableFS) WriteFile(p string, c []byte) error {
+	ref := s.backend.Load()
+	if s.tracker != nil {
+		if _, local := (*ref).(localFileBackend); !local {
+			return fmt.Errorf("versioned write requires a local backend; no editor/remote fallback")
+		}
+	}
+	err := (*ref).WriteFile(p, c)
+	if s.tracker != nil {
+		guard := &readVersionGuard{tracker: s.tracker, source: ref}
+		if err != nil {
+			guard.Invalidate([]string{p})
+		} else {
+			guard.Commit(p, fileops.BytesVersion(c))
+		}
+	}
+	return err
+}
 func (s *swappableFS) MkdirAll(p string, perm os.FileMode) error { return s.cur().MkdirAll(p, perm) }
 
 func (s *swappableFS) Access(p string) error {
@@ -84,8 +145,8 @@ func (a *acpFileBackend) WriteFile(p string, c []byte) error {
 func (a *acpFileBackend) Stat(p string) (os.FileInfo, error)        { return a.local.Stat(p) }
 func (a *acpFileBackend) MkdirAll(p string, perm os.FileMode) error { return a.local.MkdirAll(p, perm) }
 
-// SetFileBackend routes the agent's read/write tools through the given editor
-// filesystem (ACP). Pass nil to revert to the local filesystem.
+// SetFileBackend selects editor reads. Version-protected structured mutations
+// reject this non-versioned backend. Nil restores local reads and mutations.
 func (ca *CovoAgent) SetFileBackend(fs ACPFileSystem) {
 	if ca.fsOps == nil {
 		return

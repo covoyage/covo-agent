@@ -2,10 +2,12 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/covoyage/covo-agent/internal/agent/safety"
 	"github.com/covoyage/covo-agent/internal/cyber"
@@ -203,7 +205,8 @@ type CachedPrompt struct {
 	// Context changes per session/project (SOUL.md, project context, memory).
 	Context string
 	// Volatile changes frequently or per-turn.
-	Volatile string
+	Volatile           string
+	InstructionSources []InstructionSourceInspect
 }
 
 // Join concatenates the three tiers with cache-break markers.
@@ -403,25 +406,20 @@ func (pb *PromptBuilder) BuildCached(mode AgentMode) *CachedPrompt {
 	if pb.systemPrompt != "" {
 		ctxParts = append(ctxParts, pb.systemPrompt)
 	} else {
-		soul := pb.loadSoul()
-		if soul != "" {
-			matches := pb.threatScanner.Scan(soul, "SOUL.md")
-			if safety.HasHighThreat(matches) {
-				ctxParts = append(ctxParts, "[SOUL.md skipped: content blocked by threat scan]")
-			} else {
-				ctxParts = append(ctxParts, soul)
+		if home, err := os.UserHomeDir(); err == nil {
+			if soul, exists := readInstructionSource("soul", "SOUL.md", filepath.Join(home, ".covo-agent", "SOUL.md")); exists {
+				pb.scanInstructionSource(&soul)
+				parts, reports := renderInstructionSources([]instructionSource{soul}, instructionFileBytes, instructionFileBytes, identityInstructionFrame, identityInstructionOuter)
+				ctxParts = append(ctxParts, parts...)
+				cp.InstructionSources = append(cp.InstructionSources, reports...)
 			}
 		}
 	}
 
-	contextFiles := pb.loadContextFiles()
+	contextFiles, reports := pb.loadContextFilesWithReports()
+	cp.InstructionSources = append(cp.InstructionSources, reports...)
 	for _, cf := range contextFiles {
-		matches := pb.threatScanner.Scan(cf.Content, cf.Name)
-		if safety.HasHighThreat(matches) {
-			ctxParts = append(ctxParts, fmt.Sprintf("[%s skipped: content blocked by threat scan]", cf.Name))
-		} else {
-			ctxParts = append(ctxParts, cf.Content)
-		}
+		ctxParts = append(ctxParts, cf.Content)
 	}
 
 	var memSuffix string
@@ -429,16 +427,20 @@ func (pb *PromptBuilder) BuildCached(mode AgentMode) *CachedPrompt {
 		memSuffix = pb.memory.BuildPromptSuffix()
 	}
 	if memSuffix != "" {
-		// Apply section-aware budgeting so a large MEMORY.md doesn't crowd out
-		// the system prompt. Headers, italic instructions, and index lines are
-		// always preserved; only body paragraphs are trimmed.
-		memSuffix = ReadBudgetedSectionAware(memSuffix, memoryBudgetTokens)
-		matches := pb.threatScanner.Scan(memSuffix, "memory")
-		if safety.HasHighThreat(matches) {
-			ctxParts = append(ctxParts, "[memory skipped: content blocked by threat scan]")
+		source := instructionSource{info: InstructionSourceInspect{Source: "memory", Name: "memory", OriginalBytes: len(memSuffix)}, body: memSuffix}
+		if !utf8.ValidString(memSuffix) {
+			source.info.Status, source.info.Reason = "invalid_utf8", "invalid UTF-8; source skipped"
+			slog.Warn("memory instruction source skipped: invalid UTF-8")
 		} else {
-			ctxParts = append(ctxParts, memSuffix)
+			pb.scanInstructionSource(&source)
+			if source.info.Status == "" {
+				source.body = ReadBudgetedSectionAware(memSuffix, memoryBudgetTokens)
+				source.softTruncated = source.body != memSuffix
+			}
 		}
+		parts, reports := renderInstructionSources([]instructionSource{source}, memoryInstructionBytes, memoryInstructionBytes, identityInstructionFrame, identityInstructionOuter)
+		ctxParts = append(ctxParts, parts...)
+		cp.InstructionSources = append(cp.InstructionSources, reports...)
 	}
 
 	if pb.appendSystemPrompt != "" {
@@ -521,32 +523,26 @@ func (pb *PromptBuilder) BuildCached(mode AgentMode) *CachedPrompt {
 	return cp
 }
 
-func (pb *PromptBuilder) loadSoul() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	soulPath := filepath.Join(home, ".covo-agent", "SOUL.md")
-	data, err := os.ReadFile(soulPath)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
 type contextFile struct {
 	Name    string
 	Content string
 }
 
-const (
-	contextFileBudgetChars = 16000
-	maxContextFileChars    = 8000
-)
-
 func (pb *PromptBuilder) loadContextFiles() []contextFile {
+	files, _ := pb.loadContextFilesWithReports()
+	return files
+}
+
+func (pb *PromptBuilder) scanInstructionSource(source *instructionSource) {
+	if source.info.Status == "" && safety.HasHighThreat(pb.threatScanner.Scan(source.body, source.info.Name)) {
+		source.info.Status, source.info.Reason = "blocked", "content blocked by threat scan"
+		slog.Warn("instruction source blocked by threat scan", "source", source.info.Name)
+	}
+}
+
+func (pb *PromptBuilder) loadContextFilesWithReports() ([]contextFile, []InstructionSourceInspect) {
 	if pb.workDir == "" {
-		return nil
+		return nil, nil
 	}
 	candidates := []string{
 		"TOOLS.md", "COVO.md", "AGENTS.md", "agents.md",
@@ -558,8 +554,7 @@ func (pb *PromptBuilder) loadContextFiles() []contextFile {
 	}
 
 	seen := make(map[string]bool)
-	var result []contextFile
-	total := 0
+	var sources []instructionSource
 	dir := absWork
 	for i := 0; i <= maxAncestorWalk; i++ {
 		for _, name := range candidates {
@@ -568,37 +563,20 @@ func (pb *PromptBuilder) loadContextFiles() []contextFile {
 				continue
 			}
 			path := filepath.Join(dir, name)
-			data, err := os.ReadFile(path)
+			rel, err := filepath.Rel(absWork, path)
 			if err != nil {
+				rel = path
+			}
+			source, exists := readInstructionSource("project", rel, path)
+			if !exists {
 				continue
 			}
-			content := strings.TrimSpace(string(data))
-			if content == "" {
+			if source.info.Status == "empty" {
 				continue
-			}
-			if len(content) > maxContextFileChars {
-				content = content[:maxContextFileChars] + fmt.Sprintf("\n\n[...truncated %s: %d chars total]", name, len(content))
-			}
-			if total+len(content) > contextFileBudgetChars {
-				remain := contextFileBudgetChars - total
-				if remain <= 0 {
-					return result
-				}
-				content = content[:remain] + "\n\n[...truncated to project context budget]"
-			}
-			rel := name
-			if r, err := filepath.Rel(absWork, path); err == nil {
-				rel = r
 			}
 			seen[key] = true
-			total += len(content)
-			result = append(result, contextFile{
-				Name:    rel,
-				Content: fmt.Sprintf("<project_context file=\"%s\">\n%s\n</project_context>", rel, content),
-			})
-			if total >= contextFileBudgetChars {
-				return result
-			}
+			pb.scanInstructionSource(&source)
+			sources = append(sources, source)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -606,5 +584,12 @@ func (pb *PromptBuilder) loadContextFiles() []contextFile {
 		}
 		dir = parent
 	}
-	return result
+	parts, reports := renderInstructionSources(sources, projectInstructionBytes, instructionFileBytes, projectInstructionFrame, identityInstructionOuter)
+	var result []contextFile
+	for _, report := range reports {
+		if report.RenderedBytes > 0 {
+			result = append(result, contextFile{Name: report.Name, Content: parts[len(result)]})
+		}
+	}
+	return result, reports
 }

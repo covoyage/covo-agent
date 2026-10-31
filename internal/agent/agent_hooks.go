@@ -17,6 +17,7 @@ import (
 	"github.com/covoyage/covo-agent/internal/doomloop"
 	"github.com/covoyage/covo-agent/internal/lsp"
 	"github.com/covoyage/covo-agent/internal/sandbox"
+	"github.com/covoyage/covo-agent/internal/toolbinding"
 	"github.com/covoyage/covo-agent/internal/tools/capability"
 	"github.com/covoyage/covo-agent/internal/tools/fileops"
 	toolssubagent "github.com/covoyage/covo-agent/internal/tools/subagent"
@@ -307,7 +308,7 @@ func (ca *CovoAgent) fileSafetyBeforeHook() agentcore.BeforeHook {
 		var metadata capability.Metadata
 		var declared bool
 		if ca.core != nil {
-			if tool, ok := ca.core.GetTool(hc.ToolName); ok {
+			if tool, ok := toolbinding.Get(ctx, ca.core, hc.ToolName); ok {
 				metadata, declared = capability.Lookup(tool)
 			}
 		}
@@ -424,7 +425,7 @@ func (ca *CovoAgent) trajectoryBeforeHook() agentcore.BeforeHook {
 func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 	return func(ctx context.Context, hc *agentcore.HookContext) error {
 		if ca.core != nil {
-			if tool, ok := ca.core.GetTool(hc.ToolName); ok {
+			if tool, ok := toolbinding.Get(ctx, ca.core, hc.ToolName); ok {
 				if metadata, declared := capability.Lookup(tool); declared {
 					ctx = capability.WithMetadata(ctx, metadata)
 				}

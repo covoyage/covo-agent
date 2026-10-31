@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -154,72 +153,6 @@ func (f *fakeStreamProvider) Stream(ctx context.Context, req *agentcore.Provider
 		}
 	}()
 	return ch, nil
-}
-
-func TestReadStreamNoDuplicateOnBackpressure(t *testing.T) {
-	// Verify that readTimeoutStream does NOT duplicate deltas when the
-	// output channel is blocked (backpressure). The old code retried the
-	// send on timeout, causing duplicates.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	in := make(chan agentcore.StreamDelta, 1)
-	// Use a very short timeout so the timeout case fires quickly.
-	discard := slog.New(slog.DiscardHandler)
-	out := readTimeoutStream(ctx, in, 1*time.Millisecond, discard)
-
-	// Send 5 deltas via goroutine (output channel blocks, so sends may block).
-	go func() {
-		for i := 0; i < 5; i++ {
-			select {
-			case in <- agentcore.StreamDelta{Content: "x"}:
-			case <-ctx.Done():
-				return
-			}
-		}
-		close(in)
-	}()
-
-	// Wait for all goroutine activity to settle, then drain.
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	var count int
-	for range out {
-		count++
-	}
-
-	// With the fix, timeout drops unforwarded deltas — at most 1 should arrive.
-	// The key assertion is: definitely NOT 5 (the old duplicate-everything bug).
-	if count > 2 {
-		t.Fatalf("expected at most 2 deltas (timeout drops unforwarded), got %d — duplication bug present", count)
-	}
-}
-
-func TestReadStreamForwardedNormally(t *testing.T) {
-	// When the output channel is NOT blocked, every delta is forwarded once.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	in := make(chan agentcore.StreamDelta, 5)
-	out := readTimeoutStream(ctx, in, time.Second, nil)
-
-	for i := 0; i < 5; i++ {
-		in <- agentcore.StreamDelta{Content: "ok"}
-	}
-	close(in)
-
-	var got []string
-	for d := range out {
-		got = append(got, d.Content)
-	}
-	if len(got) != 5 {
-		t.Fatalf("expected 5 deltas, got %d", len(got))
-	}
-	for i, s := range got {
-		if s != "ok" {
-			t.Fatalf("delta %d: expected %q, got %q", i, "ok", s)
-		}
-	}
 }
 
 func TestStreamHealthRepetitionSignalsError(t *testing.T) {

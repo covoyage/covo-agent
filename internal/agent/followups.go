@@ -96,7 +96,7 @@ func lastExchange(messages []agentcore.Message) (user, assistant string) {
 				assistant = text
 			}
 		case agentcore.RoleUser:
-			if user == "" {
+			if user == "" && !isExternalContextMessage(msg) {
 				user = text
 			}
 		}

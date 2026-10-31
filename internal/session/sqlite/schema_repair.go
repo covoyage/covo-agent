@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 type sessionColumn struct {
@@ -35,21 +36,34 @@ func sessionColumns(reader schemaReader, table string) ([]sessionColumn, error) 
 	return columns, rows.Err()
 }
 
-func repairSessionColumns(tx *sql.Tx) error {
+var expectedSessionColumns = sync.OnceValues(func() (map[string][]sessionColumn, error) {
 	reference, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer reference.Close()
 	reference.SetMaxOpenConns(1)
 	if _, err := reference.Exec(sessionSchema); err != nil {
-		return err
+		return nil, err
 	}
+	tables := make(map[string][]sessionColumn)
 	for _, table := range []string{"schema_version", "sessions", "messages", "prompt_queue"} {
 		expected, err := sessionColumns(reference, table)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		tables[table] = expected
+	}
+	return tables, nil
+})
+
+func repairSessionColumns(tx *sql.Tx) error {
+	tables, err := expectedSessionColumns()
+	if err != nil {
+		return err
+	}
+	for _, table := range []string{"schema_version", "sessions", "messages", "prompt_queue"} {
+		expected := tables[table]
 		actual, err := sessionColumns(tx, table)
 		if err != nil {
 			return err

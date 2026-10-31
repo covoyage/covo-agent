@@ -24,16 +24,17 @@ type ToolInspect struct {
 
 // ContextInspect is a map of what is currently assembled for the model.
 type ContextInspect struct {
-	Mode           string
-	Engine         string
-	ContextLength  int64
-	Messages       int
-	MessageTokens  int64
-	SystemTokens   int
-	StableTokens   int
-	ContextTokens  int
-	VolatileTokens int
-	Layers         []ContextLayer
+	Mode               string
+	Engine             string
+	ContextLength      int64
+	Messages           int
+	MessageTokens      int64
+	SystemTokens       int
+	StableTokens       int
+	ContextTokens      int
+	VolatileTokens     int
+	Layers             []ContextLayer
+	InstructionSources []InstructionSourceInspect
 }
 
 // ContextLayer is one named slice of the assembled prompt/history.
@@ -120,6 +121,7 @@ func (ca *CovoAgent) InspectContext() ContextInspect {
 
 	if pb := ca.promptBuilder; pb != nil {
 		cp := pb.BuildCached(ca.Mode())
+		out.InstructionSources = append(out.InstructionSources, cp.InstructionSources...)
 		out.StableTokens = estimateTokens(cp.Stable)
 		out.ContextTokens = estimateTokens(cp.Context)
 		out.VolatileTokens = estimateTokens(cp.Volatile)
@@ -129,6 +131,9 @@ func (ca *CovoAgent) InspectContext() ContextInspect {
 			layer("context: SOUL / project files / memory / standing orders", cp.Context),
 			layer("volatile: plan / persona / nudges / kanban", cp.Volatile),
 		)
+	}
+	if ca.directoryHints != nil {
+		out.InstructionSources = append(out.InstructionSources, ca.directoryHints.inspect()...)
 	}
 
 	if ca.lastRepoMapInjected != "" {

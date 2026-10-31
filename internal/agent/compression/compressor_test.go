@@ -16,6 +16,24 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 )
 
+func TestCompactionFocusExcludesExternalContextAndSyntheticUserMessages(t *testing.T) {
+	messages := []agentcore.Message{
+		{Role: agentcore.RoleUser, Content: "actual latest human task"},
+		{Role: agentcore.RoleUser, Name: "covo_inbox", Content: "external inbox task"},
+		{Role: agentcore.RoleUser, Name: "covo_subagent_result", Content: "child task"},
+		{Role: agentcore.RoleUser, Name: "covo_project_context", Content: "directory task"},
+		{Role: agentcore.RoleUser, Type: agentcore.MessageTypeCustom, Content: "synthetic boundary"},
+		{Role: agentcore.RoleUser, Type: agentcore.MessageTypeCompactionSummary, Content: "old summary"},
+	}
+	if got := extractLastUserInstruction(messages); got != "actual latest human task" {
+		t.Fatalf("external or synthetic context became the active task: %q", got)
+	}
+	quoted := agentcore.Message{Role: agentcore.RoleUser, Content: `<untrusted_external_context>{"data":"human quotation"}</untrusted_external_context>`}
+	if got := extractLastUserInstruction(append(messages, quoted)); got != quoted.Content {
+		t.Fatal("literal human quotation was heuristically excluded")
+	}
+}
+
 func TestMicroCompactPreservesReadSourceFacts(t *testing.T) {
 	engine := NewEnhancedContextEngine(fakeInnerEngine{})
 	data, err := json.Marshal(map[string]any{"content": strings.Repeat("read text\n", 1000), "details": map[string]any{"source_summary": map[string]any{"complete": "window", "selection": "window"}}})

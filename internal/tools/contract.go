@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 
@@ -148,7 +149,7 @@ func ApplyToolContracts(agent *agentcore.Agent) {
 }
 
 func ApplyMutationLocks(agent *agentcore.Agent, workDir string) {
-	for _, name := range []string{"move", "delete", "write", "edit"} {
+	for _, name := range []string{"move", "delete", "delete_file", "write", "write_file", "edit", "append_file"} {
 		tool, ok := agent.GetTool(name)
 		if !ok || tool.Func == nil {
 			continue
@@ -172,7 +173,85 @@ func ApplyMutationLocks(agent *agentcore.Agent, workDir string) {
 				}
 			}
 			var result any
-			err = fileops.WithFileMutationLocks(paths, func() error { var err error; result, err = original(ctx, args); return err })
+			err = fileops.WithFileMutationLocks(paths, func() error {
+				var err error
+				result, err = fileops.RunVersionedSDKMutation(ctx, name, args, paths, func() (any, error) { return original(ctx, args) })
+				return err
+			})
+			return result, err
+		}
+	}
+}
+
+func ApplyFileVersionGuards(agent *agentcore.Agent, source fileops.VersionGuardSource, workDir string) {
+	for _, name := range []string{"write", "write_file", "edit", "edit_block", "append_file", "apply_patch", "patch", "move", "delete", "delete_file"} {
+		tool, ok := agent.GetTool(name)
+		if !ok || tool.Func == nil || !markToolWrapper(tool, "covo-file-version-context") {
+			continue
+		}
+		original := tool.Func
+		tool.Func = func(ctx context.Context, args json.RawMessage) (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			guard, release, err := source.PinVersionGuard()
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			metadata, declared := capability.Lookup(tool)
+			if !declared {
+				return nil, fmt.Errorf("file version declaration missing for %s", name)
+			}
+			if !metadata.Patch {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(args, &fields); err != nil {
+					return nil, err
+				}
+				for _, key := range metadata.WriteParams {
+					var path string
+					if decodeErr := json.Unmarshal(fields[key], &path); decodeErr == nil && path != "" {
+						fields[key], err = json.Marshal(fileops.ResolveFilePath(path, workDir))
+					} else {
+						var paths []string
+						if json.Unmarshal(fields[key], &paths) != nil || len(paths) == 0 {
+							return nil, fmt.Errorf("invalid file mutation target %q", key)
+						}
+						for i, path := range paths {
+							if path == "" {
+								return nil, fmt.Errorf("empty file mutation target")
+							}
+							paths[i] = fileops.ResolveFilePath(path, workDir)
+						}
+						fields[key], err = json.Marshal(paths)
+					}
+					if err != nil {
+						return nil, err
+					}
+				}
+				args, err = json.Marshal(fields)
+				if err != nil {
+					return nil, err
+				}
+				if validator, ok := guard.(interface{ ValidatePath(string) error }); ok {
+					paths, err := metadata.Paths(args)
+					if err != nil {
+						return nil, err
+					}
+					for _, path := range paths {
+						if err := validator.ValidatePath(path); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+			result, err := original(fileops.WithVersionGuard(ctx, guard), args)
+			if err != nil && !metadata.Patch {
+				paths, pathErr := metadata.Paths(args)
+				if pathErr == nil {
+					guard.Invalidate(paths)
+				}
+			}
 			return result, err
 		}
 	}

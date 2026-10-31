@@ -38,8 +38,8 @@ import (
 	"github.com/covoyage/covo-agent/internal/session"
 	"github.com/covoyage/covo-agent/internal/snapshot"
 	"github.com/covoyage/covo-agent/internal/telemetry"
+	"github.com/covoyage/covo-agent/internal/toolbinding"
 	agenttools "github.com/covoyage/covo-agent/internal/tools"
-	"github.com/covoyage/covo-agent/internal/tools/fileops"
 	toolsmedia "github.com/covoyage/covo-agent/internal/tools/media"
 	toolsstandingorders "github.com/covoyage/covo-agent/internal/tools/standingorders"
 	toolssubagent "github.com/covoyage/covo-agent/internal/tools/subagent"
@@ -115,6 +115,7 @@ type CovoAgent struct {
 	shellHooks               *ShellHookManager
 	snapshotMgr              *SnapshotManager
 	readTracker              *ReadTracker
+	directoryHints           *directoryContext
 	workDir                  string
 	fsOps                    *swappableFS
 	trajectory               *TrajectoryRecorder
@@ -147,7 +148,9 @@ type CovoAgent struct {
 	doomloopDetector         *doomloop.Detector
 	doomloopTurn             int         // current turn counter for doom loop tracking
 	doomloopDetected         atomic.Bool // whether a doom loop was detected this turn
-	doomloopBudgetExhausted  bool        // when true, all tool calls are blocked
+	transitionBudget         atomic.Bool
+	afterWriteUnsubscribe    func()
+	doomloopBudgetExhausted  bool // when true, all tool calls are blocked
 	hunkTracker              *hunk.Tracker
 	rolloutRecorder          *rollout.Recorder
 	rolloutStore             *rollout.Store
@@ -492,6 +495,9 @@ func restrictChildToolsets(requested, allowed []string) ([]string, error) {
 }
 
 func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
+	if !toolbinding.Supported() {
+		return nil, toolbinding.ErrUnsupportedSDK
+	}
 	// Auto-create GitWorktree if COVO_WORKTREE=true and not explicitly provided
 	if cfg.GitWorktree == nil && os.Getenv("COVO_WORKTREE") == "true" && cfg.WorkingDir != "" {
 		gw := NewGitWorktree(cfg.WorkingDir)
@@ -933,14 +939,6 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		ca.SetExecutionPhase(PhaseAct)
 	})
 
-	// Wire hunk tracker to fileops hooks so file changes are attributed.
-	// Use the agent pointer as a unique ID so only the active agent's tracker receives notifications.
-	fileops.SetAfterWriteHook(fmt.Sprintf("agent-%p", ca), func(path, toolName, toolCallID string) {
-		if ca.hunkTracker != nil {
-			ca.hunkTracker.RecordAgentEdit(path, toolName, toolCallID)
-		}
-	})
-
 	// Wire Plan mode directive injection into the system prompt.
 	promptBuilder.SetPlanModeChecker(func() bool { return ca.IsPlanMode() })
 
@@ -993,7 +991,8 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	// staging walk runs in the background so startup stays fast on large
 	// work trees; the first file-mutating tool waits for it if needed.
 	ca.snapshotMgr.TrackBaselineAsync()
-	ca.readTracker = NewReadTracker()
+	ca.readTracker = NewReadTracker(cfg.WorkingDir)
+	ca.directoryHints = &directoryContext{ca: ca}
 	ca.workDir = cfg.WorkingDir
 	ca.workspaceOnly = cfg.WorkspaceOnly
 	ca.extraWorkspaceRoots = extraWorkspaceRoots
@@ -1116,6 +1115,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	agenttools.ApplyConcurrencyDeclarations(ca.core)
 	agenttools.ApplyToolContracts(ca.core)
 	agenttools.ApplyMutationLocks(ca.core, ca.workDir)
+	agenttools.ApplyFileVersionGuards(ca.core, ca.readTracker, ca.workDir)
 	agenttools.ApplyReadSummaries(ca.core)
 
 	// Wire BackgroundReviewer to curator for post-session self-improvement
@@ -1145,6 +1145,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		ca.shellHooks.Invoke("SessionStart", ca.hookEventBase("SessionStart"))
 	}
 
+	ca.ActivateFileWriteObserver()
 	return ca, nil
 }
 
@@ -1181,6 +1182,9 @@ func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
 	// ApplyProviderMiddleware wraps later entries outside earlier ones. Observe
 	// at the innermost boundary so recovery retries emit separate attempts.
 	mws = append(mws, ca.requestObserver.wrap)
+	mws = append(mws, func(inner agentcore.Provider) agentcore.Provider {
+		return &transitionBudgetProvider{ca: ca, inner: inner}
+	})
 	// Outermost: trace every LLM call that bypasses agentcore's own model span
 	// (context compression, titles, review, guardrails, aux providers). Skips
 	// when a model span already exists, so agent turns are never double-traced.
@@ -1309,6 +1313,8 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 		remoteFS := &workspace.RemoteFS{Spec: cfg.Remote}
 		ca.fsOps.set(remoteFS)
 	}
+	ca.fsOps.bindTracker(ca.readTracker)
+	ca.readTracker.validatePath = ca.CheckWriteSafe
 	readCfg := &tools.ReadToolConfig{Operations: ca.fsOps}
 	if cfg.ModelContextLength > 0 {
 		// 10% of context window in tokens × 4 bytes/tok = context * 0.4
@@ -1366,10 +1372,7 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 	if cfg.Remote.Enabled() {
 		bashCfg = &tools.BashToolConfig{Operations: &workspace.RemoteBash{Spec: cfg.Remote}}
 	}
-	var editCfg *tools.EditToolConfig
-	if cfg.Remote.Enabled() {
-		editCfg = &tools.EditToolConfig{Operations: &workspace.RemoteFS{Spec: cfg.Remote}}
-	}
+	editCfg := &tools.EditToolConfig{Operations: ca.fsOps}
 	browserCfg := browserToolConfigFromEnv()
 	if cfg.Mode.IsCyberFamily() {
 		browserCfg.NetworkObservation = cyberBrowserNetworkConfig(ca.FindingCatalog(), logger)
@@ -1582,6 +1585,7 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 	}
 
 	lifecycleHooks = append(lifecycleHooks, toolsetFilter)
+	lifecycleHooks = append(lifecycleHooks, &directoryContextHook{ca: ca})
 	lifecycleHooks = append(lifecycleHooks, &externalContextPolicyHook{ca: ca})
 	lifecycleHooks = append(lifecycleHooks, &automaticInboxHook{ca: ca})
 
@@ -1619,10 +1623,10 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 				ca.shellHookBeforeHook(),
 				ca.toolGuardrailBeforeHook(),
 				ca.fileSafetyBeforeHook(),
+				ca.directoryHintsBeforeHook(),
 				ca.bashSafetyBeforeHook(),
 				ca.diffApprovalBeforeHook(),
 				ca.lspBeforeHook(),
-				ca.readTracker.PriorReadBeforeHook(),
 				ca.permissionGateBeforeHook(),
 				ca.trajectoryBeforeHook(),
 			},
@@ -1631,7 +1635,6 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 				ca.auditAfterHook(),
 				ca.toolGuardrailAfterHook(),
 				ca.classifyAfterHook(),
-				ca.readTracker.PriorReadAfterHook(),
 				ca.trajectoryAfterHook(),
 				ca.snapshotAfterHook(),
 				ca.doomloopAfterHook(),
@@ -1732,6 +1735,10 @@ func splitAndTrim(s string) []string {
 }
 
 func (ca *CovoAgent) Close() {
+	if ca.afterWriteUnsubscribe != nil {
+		ca.afterWriteUnsubscribe()
+		ca.afterWriteUnsubscribe = nil
+	}
 	// Wait out the async baseline snapshot: after Close no new work arrives,
 	// and the background goroutine must not outlive the store it writes to
 	// (its data dir may be torn down right after this, e.g. in tests).
@@ -2020,6 +2027,9 @@ func (ca *CovoAgent) AuxClient() *AuxiliaryClient {
 }
 
 func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, providerName, model, workingDir, homeDir string) error {
+	if model != ca.model || providerName != ca.providerName {
+		return fmt.Errorf("in-place model/provider rebuild is unsupported; replace the CovoAgent through AgentRuntime to preserve history on failure")
+	}
 	if ca.rolloutRecorder != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := ca.rolloutRecorder.Flush(ctx)
@@ -2038,7 +2048,7 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 	if chain, ok := ca.cfg.Lifecycle.(agentcore.LifecycleChain); ok && len(chain) > 1 {
 		for _, hook := range chain[1:] {
 			switch hook.(type) {
-			case *rollout.Hook, *requestObserver, *lifecycleContributorBridge, *automaticInboxHook, *acceptedHistoryHook, *externalContextPolicyHook:
+			case *rollout.Hook, *requestObserver, *lifecycleContributorBridge, *automaticInboxHook, *acceptedHistoryHook, *externalContextPolicyHook, *directoryContextHook:
 			default:
 				existingHooks = append(existingHooks, hook)
 			}
@@ -2069,6 +2079,7 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 	agenttools.ApplyConcurrencyDeclarations(ca.core)
 	agenttools.ApplyToolContracts(ca.core)
 	agenttools.ApplyMutationLocks(ca.core, ca.workDir)
+	agenttools.ApplyFileVersionGuards(ca.core, ca.readTracker, ca.workDir)
 	agenttools.ApplyReadSummaries(ca.core)
 
 	// Re-wrap the context engine in EnhancedContextEngine (carried state,

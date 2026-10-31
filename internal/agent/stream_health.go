@@ -2,10 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/safego"
@@ -15,7 +16,6 @@ import (
 const (
 	defaultStaleTimeout = 90 * time.Second
 	defaultReadTimeout  = 60 * time.Second
-	healthCheckInterval = 5 * time.Second
 
 	// Repetition-loop detection. A degenerating model can stream the same
 	// short phrase over and over ("madly repeating the same content"). We
@@ -46,6 +46,8 @@ const (
 	repetitionMinDistinct = 3
 )
 
+var ErrStreamStalled = errors.New("provider stream stalled")
+
 // markdownStructuralLinePattern matches lines that look like structured
 // Markdown (table rows, list items, headings, block quotes) rather than
 // genuinely looping prose. This content has legitimate syntactic repetition
@@ -74,12 +76,12 @@ type streamHealthMiddleware struct {
 }
 
 // NewStreamHealthMiddleware creates a middleware that monitors streaming responses
-// for staleness and read timeouts.
+// for upstream staleness and downstream backpressure.
 //
 //   - staleTimeout: if no data is received within this duration, the stream is
 //     considered stale and an error is injected to break the agent loop.
-//   - readTimeout: if a single delta read takes longer than this, a warning is
-//     logged but the stream continues.
+//   - readTimeout: if forwarding a delta takes longer than this, a warning is
+//     logged once for that delta, but it is retained until delivery or cancellation.
 func NewStreamHealthMiddleware(logger *slog.Logger, staleTimeout, readTimeout time.Duration) ProviderMiddleware {
 	if staleTimeout <= 0 {
 		staleTimeout = defaultStaleTimeout
@@ -105,59 +107,52 @@ func (m *streamHealthMiddleware) Complete(ctx context.Context, req *agentcore.Pr
 }
 
 func (m *streamHealthMiddleware) Stream(ctx context.Context, req *agentcore.ProviderRequest) (<-chan agentcore.StreamDelta, error) {
-	// Create a cancelable context BEFORE opening the inner stream and pass it
-	// down, so cancelling streamCtx (on stale or repetition detection) actually
-	// aborts the upstream provider promptly instead of letting it keep
-	// generating until the stale timeout.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	streamCtx, streamCancel := context.WithCancel(ctx)
+	started := false
+	defer func() {
+		if !started {
+			streamCancel()
+		}
+	}()
 	innerStream, err := m.inner.Stream(streamCtx, req)
 	if err != nil {
 		streamCancel()
 		return nil, err
 	}
-	// Wrap the inner stream so reads respect readTimeout.
-	timeoutStream := readTimeoutStream(streamCtx, innerStream, m.readTimeout, m.logger)
-
 	out := make(chan agentcore.StreamDelta)
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-
-	// Health monitor goroutine: watches for stale stream.
-	safego.SafeGo(func() {
-		defer streamCancel()
-		ticker := time.NewTicker(healthCheckInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-streamCtx.Done():
-				return
-			case <-ticker.C:
-				elapsed := time.Duration(time.Now().UnixNano() - lastActivity.Load())
-				if elapsed > m.staleTimeout {
-					m.logger.Warn("stream stalled, cancelling",
-						"stale_for", elapsed.Round(time.Second),
-						"timeout", m.staleTimeout)
-					return
-				}
-			}
-		}
-	}, m.logger)
-
-	// Forward goroutine: reads from timeout-wrapped stream and forwards to output.
 	safego.SafeGo(func() {
 		defer close(out)
+		defer streamCancel()
+		idle := time.NewTimer(m.staleTimeout)
+		defer idle.Stop()
 		var tail []rune    // bounded trailing text for repetition scanning
 		var sinceCheck int // runes appended since last detection scan
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case <-streamCtx.Done():
 				return
-			case delta, ok := <-timeoutStream:
+			case <-idle.C:
+				err := fmt.Errorf("%w: no upstream delta for %s", ErrStreamStalled, m.staleTimeout)
+				m.logger.Warn("stream stalled, cancelling", "timeout", m.staleTimeout)
+				streamCancel()
+				forwardStreamDelta(ctx, out, agentcore.StreamDelta{Err: err}, m.readTimeout, m.logger)
+				return
+			case delta, ok := <-innerStream:
 				if !ok {
 					return
 				}
-				lastActivity.Store(time.Now().UnixNano())
+				idle.Stop()
+				if delta.Err != nil {
+					streamCancel()
+					forwardStreamDelta(ctx, out, delta, m.readTimeout, m.logger)
+					return
+				}
 				if delta.Content != "" {
 					tail = append(tail, []rune(delta.Content)...)
 					if len(tail) > repetitionScanTail {
@@ -177,24 +172,21 @@ func (m *streamHealthMiddleware) Stream(ctx context.Context, req *agentcore.Prov
 							// a corrective steering nudge, and gives the model
 							// another chance (escalating, then giving up)
 							// rather than ending the turn outright.
-							select {
-							case out <- agentcore.StreamDelta{Err: agentcore.ErrRepetitionLoop}:
-							case <-streamCtx.Done():
-							}
-							streamCancel() // abort upstream promptly
+							streamCancel()
+							forwardStreamDelta(ctx, out, agentcore.StreamDelta{Err: agentcore.ErrRepetitionLoop, Usage: delta.Usage}, m.readTimeout, m.logger)
 							return
 						}
 					}
 				}
-				select {
-				case out <- delta:
-				case <-streamCtx.Done():
+				if !forwardStreamDelta(ctx, out, delta, m.readTimeout, m.logger) {
 					return
 				}
+				idle.Reset(m.staleTimeout)
 			}
 		}
 	}, m.logger)
 
+	started = true
 	return out, nil
 }
 
@@ -254,30 +246,24 @@ func distinctRuneCount(s []rune) int {
 	return len(seen)
 }
 
-// readTimeoutStream wraps a stream channel so that each read has a timeout.
-// On timeout, a warning is logged and a sentinel delta with an error is emitted.
-func readTimeoutStream(ctx context.Context, in <-chan agentcore.StreamDelta, timeout time.Duration, logger *slog.Logger) <-chan agentcore.StreamDelta {
-	out := make(chan agentcore.StreamDelta)
-	safego.SafeGo(func() {
-		defer close(out)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case delta, ok := <-in:
-				if !ok {
-					return
-				}
-				select {
-				case out <- delta:
-				case <-ctx.Done():
-					return
-				case <-time.After(timeout):
-					logger.Warn("stream read timed out, dropping delta",
-						"timeout", timeout)
-				}
-			}
-		}
-	}, logger)
-	return out
+func forwardStreamDelta(ctx context.Context, out chan<- agentcore.StreamDelta, delta agentcore.StreamDelta, timeout time.Duration, logger *slog.Logger) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case out <- delta:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		logger.Warn("stream consumer is slow; retaining delta until delivery or cancellation", "timeout", timeout)
+	}
+	select {
+	case out <- delta:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

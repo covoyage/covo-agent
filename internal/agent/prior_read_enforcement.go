@@ -10,30 +10,61 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/covoyage/covo-agent/internal/tools/fileops"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
 type ReadTracker struct {
-	mu   sync.RWMutex
-	read map[string]bool
+	mu           sync.RWMutex
+	read         map[string]fileObservation
+	workDir      string
+	backendMu    sync.RWMutex
+	source       func() (any, bool)
+	validatePath func(string) error
 }
 
-func NewReadTracker() *ReadTracker {
+type fileObservation struct {
+	version fileops.FileVersion
+	source  any
+	partial bool
+}
+
+func NewReadTracker(workDirs ...string) *ReadTracker {
+	cwd := ""
+	if len(workDirs) > 0 {
+		cwd = workDirs[0]
+	}
 	return &ReadTracker{
-		read: make(map[string]bool),
+		read: make(map[string]fileObservation), workDir: cwd,
 	}
 }
 
-func (t *ReadTracker) RecordRead(filePath string) {
+// RecordRead is explicit host-side observation, not an after-hook that guesses
+// which bytes an earlier tool call returned.
+func (t *ReadTracker) RecordRead(filePath string) error {
+	path := fileops.CanonicalFilePath(filePath, t.workDir)
+	version, err := fileops.CurrentFileVersion(path)
+	if err != nil {
+		return err
+	}
+	if !version.Exists {
+		return fmt.Errorf("cannot record a missing file: %s", path)
+	}
+	source, local := t.currentSource()
+	if !local {
+		return fmt.Errorf("host observation requires a local file backend")
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.read[filepath.Clean(filePath)] = true
+	t.read[path] = fileObservation{version: version, source: source}
+	return nil
 }
 
 func (t *ReadTracker) HasRead(filePath string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.read[filepath.Clean(filePath)]
+	observed, found := t.read[fileops.CanonicalFilePath(filePath, t.workDir)]
+	return found && observed.version.Exists
 }
 
 func (t *ReadTracker) Snapshot() []string {
@@ -46,22 +77,79 @@ func (t *ReadTracker) Snapshot() []string {
 	return files
 }
 
-func (t *ReadTracker) PriorReadAfterHook() agentcore.AfterHook {
-	return func(ctx context.Context, hc *agentcore.HookContext, result string, err error) {
-		if hc.ToolName != "read" {
-			return
+func (t *ReadTracker) currentSource() (any, bool) {
+	if t.source == nil {
+		return nil, true
+	}
+	return t.source()
+}
+
+func (t *ReadTracker) observeBytes(path string, data []byte, partial bool, source any) error {
+	t.backendMu.RLock()
+	defer t.backendMu.RUnlock()
+	current, local := t.currentSource()
+	if !local || current != source {
+		return fmt.Errorf("file backend changed during read; retry the read")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.read[fileops.CanonicalFilePath(path, t.workDir)] = fileObservation{version: fileops.BytesVersion(data), partial: partial, source: source}
+	return nil
+}
+
+type readVersionGuard struct {
+	tracker *ReadTracker
+	source  any
+}
+
+func (g *readVersionGuard) ValidatePath(path string) error {
+	if g.tracker.validatePath != nil {
+		return g.tracker.validatePath(path)
+	}
+	return nil
+}
+
+func (t *ReadTracker) PinVersionGuard() (fileops.VersionGuard, func(), error) {
+	t.backendMu.RLock()
+	source, local := t.currentSource()
+	if !local {
+		t.backendMu.RUnlock()
+		return nil, nil, fmt.Errorf("versioned structured mutations are unavailable for ACP/editor or remote backends; no disk fallback is allowed")
+	}
+	return &readVersionGuard{tracker: t, source: source}, t.backendMu.RUnlock, nil
+}
+func (g *readVersionGuard) Check(path string, version fileops.FileVersion) error {
+	t := g.tracker
+	key := fileops.CanonicalFilePath(path, t.workDir)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	observed, found := t.read[key]
+	if !found {
+		if !version.Exists {
+			return nil
 		}
-		var args map[string]any
-		if err := json.Unmarshal(hc.Arguments, &args); err != nil {
-			return
-		}
-		path, _ := args["path"].(string)
-		if path == "" {
-			path, _ = args["file_path"].(string)
-		}
-		if path != "" {
-			t.RecordRead(path)
-		}
+		return fmt.Errorf("%q has no observed byte-version baseline; read it with a compatible text read tool before editing", path)
+	}
+	if observed.source != g.source || observed.version != version {
+		delete(t.read, key)
+		return fmt.Errorf("%q changed since the observed read/write; reread before retrying", path)
+	}
+	return nil
+}
+func (g *readVersionGuard) Commit(path string, version fileops.FileVersion) {
+	t := g.tracker
+	key := fileops.CanonicalFilePath(path, t.workDir)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	old := t.read[key]
+	t.read[key] = fileObservation{version: version, source: g.source, partial: old.partial}
+}
+func (g *readVersionGuard) Invalidate(paths []string) {
+	t := g.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, path := range paths {
+		delete(t.read, fileops.CanonicalFilePath(path, t.workDir))
 	}
 }
 

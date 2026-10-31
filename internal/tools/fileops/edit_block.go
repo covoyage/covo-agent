@@ -130,6 +130,10 @@ func BuildEditBlockTool() *agentcore.Tool {
 			var result *editResult
 
 			lockErr := withFileMutationLock(path, func() error {
+				expected, err := CheckCurrentFileVersion(ctx, path)
+				if err != nil {
+					return err
+				}
 				content, err := os.ReadFile(path)
 				if err != nil {
 					if os.IsNotExist(err) {
@@ -139,6 +143,12 @@ func BuildEditBlockTool() *agentcore.Tool {
 				}
 
 				originalText := string(content)
+				if BytesVersion(content) != expected {
+					return fmt.Errorf("file changed while reading for edit; reread %s", path)
+				}
+				if err := CheckFileVersion(ctx, path, BytesVersion(content)); err != nil {
+					return err
+				}
 				lineEnding := detectLineEnding(originalText)
 
 				matches, matchErr := matchAllEdits(originalText, edits)
@@ -152,9 +162,14 @@ func BuildEditBlockTool() *agentcore.Tool {
 
 				newText := applyEdits(originalText, matches)
 
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err := os.WriteFile(path, []byte(newText), 0644); err != nil {
+					InvalidateFileVersions(ctx, []string{path})
 					return fmt.Errorf("write file: %w", err)
 				}
+				CommitFileVersion(ctx, path, BytesVersion([]byte(newText)))
 				notifyAfterWrite(path, "edit_block", "")
 
 				diff := generateEditDiff(originalText, newText)
