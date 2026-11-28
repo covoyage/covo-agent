@@ -386,6 +386,144 @@ TUI/ACP 保留状态的切换会先私下准备候选实例，再发布。正在
 
 ACP 替换后保留权限请求器及编辑器文件系统，重建失败不再提前发布新模型/模式元数据或返回成功；支持 `ContextRebuildable` 的宿主可传递服务端取消。直接在原对象上改变模型/Provider 的 `CovoAgent.Rebuild` 现在明确拒绝，嵌入宿主应改用 `AgentRuntime.ReplaceContext`。新路径依赖相邻 covonaut 的请求预览/严格压缩配套 API。由于注册身份保护已成为强制要求，保持已发布 v1.1.7 的 `GOWORK=off` 构建现在会在 Agent 初始化时拒绝运行；发行前须先发布并选择配套 SDK。
 
+### 平台无关的 ACP 接入
+
+`covo-agent acp` 是平台无关的 Agent 入口。按普通 covo 配置 Provider/模型，
+再让 ACP 客户端启动：
+
+```bash
+covo-agent acp
+# 可选：隔离状态目录并添加宿主提供的 Skills
+covo-agent acp --state-dir /private/path/covo-acp --skills-dir /path/to/skills
+```
+
+客户端通过 stdio 交换按行分隔的 JSON-RPC 消息，在 `session/new`、
+`session/load` 或 `session/resume` 中传入绝对工作目录 `cwd`。
+标准交互不需要平台 API Token、平台身份或私有会话元数据。
+进程启动、工作区准备、任务调度及平台自己的完成/审阅流程归客户端；
+模型/工具执行和会话状态归 covo。
+
+互通需要 ACP 版本及能力兼容，且**客户端允许配置 ACP Agent 可执行程序**。
+实现 ACP 不等于自动进入平台写死的 Runtime 选择器。项目不内置平台专属注册、
+轮询或回调服务，也不借用其他 Agent 的身份。
+
+`covo-agent acp` 使用标准会话、任务、审批及 MCP 消息。模型文字/思考与工具进度
+实时发送。失败/空输出尝试中已经发送的内容不撤回，但终态仍明确返回错误或取消，
+被拒绝的尝试不会进入已接受会话历史；不要求客户端支持私有 reset/撤回扩展。
+`session/load` 回放公开会话与工具历史后回复；`session/resume` 恢复但不回放，
+系统提示及内部任务 DATA 不对外回放。支持标准 `configOptions` /
+`session/set_config_option`，保留旧模型/模式方法。
+支持控制的模型/Provider 才显示 `effort` 思考强度选项；所选值在支持时保留至
+模型/模式切换、fork 和重启。OpenAI 兼容请求会实际传递推理参数，不只修改显示元数据。
+
+`session/fork` 将富历史复制为独立会话，不重跑模型或工具，也不继承来源会话的目录/
+审批授权与私有宿主上下文。`session/close` 取消并等待活动任务、保存历史后释放会话，
+仍可恢复；`session/delete` 删除历史及元数据，不删除工作区文件。失败明确报告，
+中断或不确定持久化结果须核对，不能自动重放任务。
+
+new/load/resume/fork 的标准 `additionalDirectories` 通过既有路径检查授予额外工作区：
+只接受绝对、已存在的目录，最多 16 个；拒绝文件系统根、HOME 及重复目录。
+重新连接时替换旧客户端授权，未提供目录即清除旧授权；权限拒绝和真人检查点仍有效。
+
+图片及内嵌资源通过类型化内容进入执行、持久化与回放，不再替换为附件占位提示。
+资源链接保留为引用，不静默读取本地文件或绕过工具权限。非法/不支持的输入明确拒绝，
+不声明音频支持；所选 Provider/模型也必须支持相应内容。
+增量保存也保留富消息载荷，追加语义不变；ACP 关闭/重新连接使用原子完整快照替换，
+避免重复追加同一段历史。支持文本和图片资源 blob，PDF 等未支持的二进制 MIME
+明确拒绝。
+文本 `annotations.audience` 不仅保留用于回放，也落实输入语义：
+仅给用户的文本不进入模型请求或压缩；仅给 Assistant 的文本作为模型上下文，
+不成为真人任务或标题输入。只有展示文本、没有模型可见内容的 Prompt 明确拒绝。
+记录的工具终态在重启/fork 后保留，失败或取消的工具回放为失败，不伪装成功。
+旧记录没有终态信息时保留原有回放行为，不从输出文本猜测真实执行结果。
+会话索引读取/解析失败返回 JSON-RPC 错误，不回退为空列表或仅活动会话列表。
+
+模型使用 `provider:model` 标识，跨 Provider 切换保留历史；
+`covo-agent acp --list-models` 输出已配置模型，不创建会话。
+`--state-dir` / `COVO_ACP_STATE_DIR` 独立控制状态目录，不改变可信 CLI Profile、
+HOME 或 Provider 凭证。
+
+客户端可通过 `_meta.covo` 传递临时宿主选项（`model`、`mode`、`systemPrompt`）；
+这是可选扩展，普通客户端不依赖它。
+通过标准 `mcpServers` 传入 MCP，支持 stdio/HTTP，不声明旧式 SSE；
+MCP 重名或宿主连接失败明确报错，环境变量及 Header 值不写入会话元数据。
+托管简报作为具名 `covo_project_context` 任务 DATA 交付，不放宽项目指令预算；
+超过 **16,000 个解码后 UTF-8 字节**即拒绝，不截断关键规则。
+
+执行失败返回 JSON-RPC 错误，取消返回 `cancelled`，恢复失败不静默新建会话。
+模型调用用量包含已观察的失败/空输出尝试，并按模型归属，不冒充 Provider
+实际美元账单。Prompt 用量遵循 ACP 的回合结束用量草案，模型/cache 明细保留为可选元数据，
+标准 `usage_update` 以 `used` 报告当前请求（含已选择工具 Schema）的估算输入量，
+以 `size` 报告配置的上下文窗口，与累计账单用量分离，并附可选估算标记；
+窗口未知时不发送，估算失败记录日志。消息/思考的 `messageId` 在重启/fork 后保持稳定。
+已接纳工具结果包含标准文本/图片 `content`，文件/工作目录的绝对路径 `locations`
+也用于审批预览；展示不读取文件、不授予权限。已确认的本地文本修改通过标准 `diff`
+发送修改链路持有的完整前后字节，保留 BOM、换行、创建时的 null 原文和删除后的空文本。
+快照持久化用于一致的重启/fork 回放，不进入模型上下文，不扩充普通工具文本/offload。
+二进制或最终效果未知的路径不伪造 diff，通过警告或明确失败报告说明；
+部分成功的 patch 只展示已知完成的效果。
+ACP 审批请求也提供这些本地修改的标准拟议 `diff`：先检查路径/工具策略，再只读规划，
+一次客户端审批后独立复核规划时的所有字节版本，最后才修改（包括创建父目录）。
+预览与执行复用同一原文/规划，不为展示额外读文件。拒绝、关闭审批或取消均不写入；
+审批期间文件变化、新文件出现或观察基线更新都明确失败。无效规划在请求审批前失败。
+拟议快照不进入历史/模型上下文，仅已确认结果持久化。
+二进制路径保留普通审批，不伪造文本 diff。既有 TUI/无头审批时机不变；
+版本保护修改仍仅支持本地普通文件。
+仅提供单次授权；
+普通 ACP 审批不能绕过 covo 权限及真人检查点限制。
+排队任务保留各自的请求上下文：取消会传至活动的模型/工具执行，尚未开始且已取消的
+任务会在执行前跳过。
+
+命令列表只声明 `/compact [focus]`，复用已有原子压缩快照链路，不回显或执行新的普通任务。
+历史不足时明确报告压缩没有进展，不替换原有历史。
+命令只接受人类任务文本；附件和额外的 assistant-only 上下文明确拒绝，不静默丢弃。
+未知斜杠命令仍作为普通 Prompt；不暴露 TUI 或审批命令。
+
+声明 `clientCapabilities.session.compaction: {}` 的客户端接收协商后的
+`compaction_update`，压缩操作 ID 稳定。每次已开始的压缩均以 `completed`、
+`failed` 或 `cancelled` 结束，包括成功的无操作；终态摘要为文本块或 `null`。
+其他客户端接收标准 `session_info_update`，附可选 `io.covoyage/compaction` 元数据。
+成功生成的摘要及其 ID 写入原子快照，重启/fork 后 load 回放保持一致。
+失败、取消或没有生成摘要的无操作不伪造回放记录，内部摘要脚手架及确认消息不展示。
+暂不声明摘要流式输出；模型切换的独立候选压缩不发送这组压缩生命周期通知。
+
+客户端明确声明 `clientCapabilities.elicitation.form: {}` 后，`ask_user` 和 `clarify`
+通过绑定当前会话/工具的 `elicitation/create` 请求询问。表单保留选项说明、默认值及
+原生多选；独立的可选自定义回答字段允许在建议选项之外输入自由文本。
+回答严格校验，不强制转换类型。缺失/null 的表单能力、拒答、关闭表单或接受但未填写
+仍使用工具声明的默认值（未声明则失败）。非法回答、传输错误和 Prompt 取消不冒充默认
+答案；`ask_user` 自身设置的询问超时在父 Prompt 仍活动时可继续使用默认值。
+疑似凭据类询问保守拒绝，不发送表单、不静默取默认值。
+模型/模式/effort 替换保留表单回调；询问不授予工具权限，也不能满足真人检查点。
+
+客户端明确声明 `clientCapabilities.elicitation.url: {}` 后，可接收 MCP 2025-11-25
+发起的 URL `elicitation/create` 及 URL-required 错误（`-32042`）。支持 stdio 和
+HTTP POST SSE：stdio 在每个连接上串行关联工具调用，HTTP 绑定原 POST，
+不会随意选择活动调用。无法关联来源的 GET 请求明确拒绝；GET/POST 流均可接收
+`notifications/elicitation/complete`。MCP 初始化声明 URL 传输能力，但没有交互宿主
+或 ACP 未协商 URL 时明确失败；暂不接通 MCP 发起的表单及其他 MCP 协议版本。
+MCP 服务端取消绑定原反向请求 ID，不会误取消使用相同数字 ID 的客户端请求。
+
+`accept` 仅代表同意导航，**不代表授权完成**。只有原配置 MCP 连接发出的完成通知
+才能映射为 ACP `elicitation/complete`，沿用原不透明 ACP ID，未知/重复 ID 忽略。
+不自动重试原工具。可信 MCP 服务必须验证发起与完成交互的认证用户一致，
+并提供不含凭据、个人数据或预授权访问的公开流程 URL。Covo 校验常见不安全 URL，
+除回环开发地址外要求 HTTPS，不自行打开/预取网页或取得凭据。客户端必须展示完整
+URL，征得同意后在模型无法访问的安全上下文打开。URL 接受回答中的 content 拒绝，
+拒答/关闭的 content 忽略。URL 和完成句柄不持久化，URL-required 错误证据仅保留
+字节数/哈希。取消、连接关闭和运行时替换不伪造完成；每个连接最多保留 64 个未完成交互。
+
+这些 ACP 能力需要配套 SDK；未修改的已发布 SDK 明确拒绝运行，
+发行前必须发布并选择配套 SDK。
+
+本地端到端测试使用独立标准 JSON-RPC 客户端、mock LLM API 和真实 covo 二进制，
+不引入平台依赖或私有元数据：
+
+```bash
+COVO_TEST_ACP_BINARY=/absolute/path/to/covo-agent \
+  go test ./internal/acp -run '^TestStandardACP.*ActualProcess$' -count=1 -v
+```
+
 ### Provider 错误与有界空输出恢复
 
 原生 HTTP Provider 保留结构化状态码、错误 code/type 与 Retry-After。SDK 的统一判断同时驱动模型重试/failover 与应用恢复：明确额度/余额耗尽为终止错误，不自动换账号或 fallback；普通限流仍可暂时恢复。每模型步骤/目标链的传输恢复最多 **3 次重试、累计回退等待 60 秒**，遵守 Retry-After，不提前重试；提示等待超剩余预算时明确停止。调用方取消仍可打断等待；网络/请求超时与回退等待预算相互独立。

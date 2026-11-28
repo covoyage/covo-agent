@@ -50,6 +50,10 @@ func ApplyReadSummaries(agent *agentcore.Agent) {
 			if err != nil {
 				return result, err
 			}
+			// Rich carriers may marshal as {}; retain their typed media transport.
+			if _, rich := result.(agentcore.BlockCarrier); rich {
+				return result, nil
+			}
 			data, marshalErr := json.Marshal(result)
 			if marshalErr != nil {
 				return result, nil

@@ -84,6 +84,22 @@ func requestInputBudget(request *agentcore.ProviderRequest, window int64) (used,
 	return used, limit, nil
 }
 
+func (ca *CovoAgent) ContextUsage(ctx context.Context) (used, size int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	size = ca.cfg.ContextWindow
+	if size <= 0 {
+		return 0, 0, nil
+	}
+	request, err := ca.transitionRequest(ctx, ca.core.State().Messages())
+	if err != nil {
+		return 0, 0, err
+	}
+	used, _, err = requestInputBudget(request, size)
+	return used, size, err
+}
+
 func (ca *CovoAgent) transitionRequest(ctx context.Context, messages []agentcore.Message) (*agentcore.ProviderRequest, error) {
 	preview, ok := any(ca.core).(interface {
 		PreviewModelRequest(context.Context, []agentcore.Message) (*agentcore.ProviderRequest, error)

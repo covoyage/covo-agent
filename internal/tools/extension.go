@@ -93,6 +93,7 @@ type Extension struct {
 	handoffCallback     HandoffCallback
 	askUserMu           sync.RWMutex
 	askUserCallback     AskUserFunc
+	questionCallback    QuestionFunc
 	sandbox             sandbox.Sandbox
 	logger              *slog.Logger
 	webFetchTransport   http.RoundTripper
@@ -321,7 +322,29 @@ func (e *Extension) SetHandoffCallback(cb HandoffCallback) {
 func (e *Extension) SetAskUserCallback(cb AskUserFunc) {
 	e.askUserMu.Lock()
 	e.askUserCallback = cb
+	e.questionCallback = nil
 	e.askUserMu.Unlock()
+}
+
+func (e *Extension) SetQuestionCallback(cb QuestionFunc) {
+	e.askUserMu.Lock()
+	e.questionCallback = cb
+	e.askUserCallback = nil
+	e.askUserMu.Unlock()
+}
+
+func (e *Extension) askQuestion(ctx context.Context, question Question) (QuestionAnswer, error) {
+	e.askUserMu.RLock()
+	rich, legacy := e.questionCallback, e.askUserCallback
+	e.askUserMu.RUnlock()
+	if rich != nil {
+		answer, err := rich(ctx, question)
+		if err != nil {
+			return answer, toolsplanning.QuestionError{Err: err}
+		}
+		return answer, nil
+	}
+	return toolsplanning.LegacyQuestion(toolsplanning.AskFunc(legacy))(ctx, question)
 }
 
 func (e *Extension) askUser(ctx context.Context, question string, options []string, defaultValue string) (string, error) {
@@ -516,7 +539,7 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 			return toolssessions.ReadSessionHistory(e.sessionsDir, id, limit, includeTools)
 		}),
 		toolsplanning.BuildTodoTool(e.todoStore),
-		toolsplanning.BuildClarifyTool(e.askUser),
+		toolsplanning.BuildClarifyQuestionTool(e.askQuestion),
 		buildSendMessageTool(),
 		buildMoATool(MoAConfig{Provider: provider, DefaultModel: model}),
 		// Batch 2: cronjob (media tools registered below when backends exist)
@@ -569,7 +592,7 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 		// Batch 9: human_handoff
 		buildHumanHandoffTool(e.handoffCallback),
 		// Batch 9b: ask_user (structured questions with options + default)
-		buildAskUserTool(e.askUser),
+		buildAskUserQuestionTool(e.askQuestion),
 		// Batch 9c: spill (explicit result offload with lineage) + spill_list
 		BuildSpillTool(e.homeDir, func() string {
 			if e.sessionIDFn != nil {
@@ -987,18 +1010,48 @@ func (e *Extension) KanbanManager() *kanban.KanbanManager {
 }
 
 // AutoConnectMCPServers reads MCP server configs from a map and connects
-// to each one. Logs warnings on failure but does not return an error.
-func (e *Extension) AutoConnectMCPServers(ctx context.Context, servers map[string]MCPConfig) {
+// to each one. Host session connections fail explicitly; legacy config remains
+// best-effort with diagnostics.
+func (e *Extension) AutoConnectMCPServers(ctx context.Context, servers map[string]MCPConfig) error {
 	e.setDirectMCPSelections(servers)
+	var failures []error
 	for name, srv := range servers {
-		if srv.Command == "" {
+		if srv.Command == "" && srv.Endpoint == "" && !srv.Strict {
 			continue
 		}
-		n, err := e.mcpStore.AutoConnect(ctx, name, srv.Command, srv.Args, srv.Env, srv.Timeout)
+		n, err := e.mcpStore.AutoConnectConfigured(ctx, name, srv)
 		if err != nil {
 			e.logger.Warn("MCP auto-connect failed", "name", name, "err", err)
+			if srv.Strict {
+				failures = append(failures, fmt.Errorf("host MCP %q: %w", name, err))
+			}
 		} else {
 			e.logger.Info("MCP auto-connect succeeded", "name", name, "tools", n)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (e *Extension) SetMCPURLElicitationRequester(
+	request func(context.Context, string, string) (json.RawMessage, error),
+	complete func(context.Context, string) error,
+	abandon func(string),
+) {
+	e.mcpStore.mu.Lock()
+	defer e.mcpStore.mu.Unlock()
+	e.mcpStore.urlCallbacks = mcpURLCallbacks{request: request, complete: complete, abandon: abandon}
+}
+
+func (e *Extension) CloseMCPConnections() {
+	e.mcpStore.mu.Lock()
+	servers := e.mcpStore.servers
+	e.mcpStore.closed = true
+	e.mcpStore.servers = make(map[string]*mcpServer)
+	e.mcpStore.urlCallbacks = mcpURLCallbacks{}
+	e.mcpStore.mu.Unlock()
+	for _, server := range servers {
+		if server.closeConn != nil {
+			server.closeConn()
 		}
 	}
 }
@@ -1010,9 +1063,14 @@ func (e *Extension) NewCronScheduler(runner CronRunner) *CronScheduler {
 
 // MCPConfig represents an MCP server configuration.
 type MCPConfig struct {
-	AlwaysDirectTools []string `yaml:"always_direct_tools,omitempty"`
-	Command           string   `yaml:"command"`
-	Args              []string `yaml:"args,omitempty"`
-	Env               []string `yaml:"env,omitempty"` // env var names to pass through (resolved from os.Getenv at launch)
-	Timeout           int      `yaml:"timeout,omitempty"`
+	AlwaysDirectTools []string          `yaml:"always_direct_tools,omitempty"`
+	Command           string            `yaml:"command"`
+	Args              []string          `yaml:"args,omitempty"`
+	Env               []string          `yaml:"env,omitempty"` // env var names to pass through (resolved from os.Getenv at launch)
+	Timeout           int               `yaml:"timeout,omitempty"`
+	EnvValues         map[string]string `yaml:"-" json:"-"`
+	Transport         string            `yaml:"-" json:"-"`
+	Endpoint          string            `yaml:"-" json:"-"`
+	Headers           map[string]string `yaml:"-" json:"-"`
+	Strict            bool              `yaml:"-" json:"-"`
 }

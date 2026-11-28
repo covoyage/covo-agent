@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -26,6 +27,9 @@ func NewACPCommand() *cobra.Command {
 	var wsAddr string
 	var remote string
 	var remoteRuntime bool
+	var listModels bool
+	var stateDir string
+	var skillDirs []string
 	acpCmd := &cobra.Command{
 		Use:   "acp",
 		Short: "Run the ACP server",
@@ -34,6 +38,13 @@ func NewACPCommand() *cobra.Command {
 			if version {
 				fmt.Fprintf(cmd.OutOrStdout(), "covo-agent v%s (ACP)\n", cli.Version)
 				return nil
+			}
+			if listModels {
+				models, err := acpadapt.ListModels()
+				if err != nil {
+					return err
+				}
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(models)
 			}
 			if check {
 				if err := cli.LoadDotEnv(); err != nil {
@@ -81,10 +92,6 @@ func NewACPCommand() *cobra.Command {
 				Level: logutil.ResolveLevel(slog.LevelWarn),
 			}))
 
-			if !cli.HasProviderConfigured() {
-				return fmt.Errorf("no provider configured. Run: covo-agent --setup")
-			}
-
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
 
@@ -116,7 +123,10 @@ func NewACPCommand() *cobra.Command {
 				return relay.Start(ctx)
 			}
 
-			server, err := acpadapt.NewServer(context.Background(), logger)
+			if stateDir == "" {
+				stateDir = os.Getenv("COVO_ACP_STATE_DIR")
+			}
+			server, err := acpadapt.NewServerWithSkills(ctx, logger, stateDir, skillDirs)
 			if err != nil {
 				return fmt.Errorf("create ACP server: %w", err)
 			}
@@ -127,6 +137,9 @@ func NewACPCommand() *cobra.Command {
 	acpCmd.Flags().BoolVar(&check, "check", false, "verify ACP dependencies and exit")
 	acpCmd.Flags().BoolVar(&doSetup, "setup", false, "run interactive provider/model setup")
 	acpCmd.Flags().BoolVar(&version, "version", false, "show version and exit")
+	acpCmd.Flags().BoolVar(&listModels, "list-models", false, "list configured provider:model identifiers as JSON without starting a session")
+	acpCmd.Flags().StringVar(&stateDir, "state-dir", "", "ACP session/state directory (defaults to COVO_ACP_STATE_DIR or ~/.acp-agent)")
+	acpCmd.Flags().StringSliceVar(&skillDirs, "skills-dir", nil, "additional host-owned task skill directories")
 	acpCmd.Flags().BoolVar(&wsMode, "ws", false, "start as WebSocket relay server (for remote IDE integration)")
 	acpCmd.Flags().StringVar(&wsAddr, "addr", "127.0.0.1:17891", "WebSocket relay address; non-loopback requires COVO_ACP_WS_TOKEN (use with --ws)")
 	acpCmd.Flags().StringVar(&remote, "remote", "", "remote workspace (user@host:/path or ssh://user@host/path)")

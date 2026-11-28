@@ -36,6 +36,7 @@ type RuntimeCommand struct {
 	Priority  CommandPriority
 	Input     string
 	CreatedAt time.Time
+	ctx       context.Context
 	done      chan commandResult
 }
 
@@ -64,8 +65,12 @@ func NewCommandQueue() *CommandQueue {
 }
 
 func (q *CommandQueue) Enqueue(owner string, mode CommandMode, priority CommandPriority, input string) *RuntimeCommand {
+	return q.EnqueueContext(context.Background(), owner, mode, priority, input)
+}
+
+func (q *CommandQueue) EnqueueContext(ctx context.Context, owner string, mode CommandMode, priority CommandPriority, input string) *RuntimeCommand {
 	if q == nil {
-		return &RuntimeCommand{Owner: owner, Mode: mode, Priority: priority, Input: input, done: make(chan commandResult, 1)}
+		return &RuntimeCommand{Owner: owner, Mode: mode, Priority: priority, Input: input, ctx: ctx, done: make(chan commandResult, 1)}
 	}
 	if owner == "" {
 		owner = "default"
@@ -79,7 +84,7 @@ func (q *CommandQueue) Enqueue(owner string, mode CommandMode, priority CommandP
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		cmd := &RuntimeCommand{Owner: owner, Mode: mode, Priority: priority, Input: input, done: make(chan commandResult, 1)}
+		cmd := &RuntimeCommand{Owner: owner, Mode: mode, Priority: priority, Input: input, ctx: ctx, done: make(chan commandResult, 1)}
 		cmd.done <- commandResult{err: fmt.Errorf("session command queue closed")}
 		close(cmd.done)
 		return cmd
@@ -92,6 +97,7 @@ func (q *CommandQueue) Enqueue(owner string, mode CommandMode, priority CommandP
 		Priority:  priority,
 		Input:     input,
 		CreatedAt: time.Now(),
+		ctx:       ctx,
 		done:      make(chan commandResult, 1),
 	}
 	switch priority {

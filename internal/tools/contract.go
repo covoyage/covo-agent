@@ -189,6 +189,11 @@ func ApplyFileVersionGuards(agent *agentcore.Agent, source fileops.VersionGuardS
 		if !ok || tool.Func == nil || !markToolWrapper(tool, "covo-file-version-context") {
 			continue
 		}
+		if metadata, declared := capability.Lookup(tool); declared {
+			metadata.PlannedMutation = name == "write" || name == "write_file" || name == "move" || name == "delete" || name == "delete_file" ||
+				name == "edit_block" || name == "append_file" || name == "apply_patch" || name == "edit" && slices.Contains(tool.Tags, "sdk-planned-mutation")
+			capability.Declare(tool, metadata)
+		}
 		original := tool.Func
 		tool.Func = func(ctx context.Context, args json.RawMessage) (any, error) {
 			if err := ctx.Err(); err != nil {
@@ -245,14 +250,21 @@ func ApplyFileVersionGuards(agent *agentcore.Agent, source fileops.VersionGuardS
 					}
 				}
 			}
-			result, err := original(fileops.WithVersionGuard(ctx, guard), args)
-			if err != nil && !metadata.Patch {
+			ctx, diffs := fileops.WithDiffCollector(fileops.WithVersionGuard(ctx, guard))
+			if planner, ok := any(agent).(interface {
+				HasToolMutationApprovalForContext(context.Context) bool
+				ApproveToolMutationForContext(context.Context, json.RawMessage) error
+			}); ok && planner.HasToolMutationApprovalForContext(ctx) {
+				ctx = fileops.WithMutationApproval(ctx, planner.ApproveToolMutationForContext)
+			}
+			result, err := original(ctx, args)
+			if err != nil && !metadata.Patch && !fileops.MutationNotStarted(err) {
 				paths, pathErr := metadata.Paths(args)
 				if pathErr == nil {
 					guard.Invalidate(paths)
 				}
 			}
-			return result, err
+			return diffs.Wrap(result), err
 		}
 	}
 }

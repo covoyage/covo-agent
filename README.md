@@ -386,6 +386,191 @@ For an owned session, the validated history is committed through a dedicated **a
 
 ACP retains its permission requester/editor filesystem across replacement and no longer publishes changed model/mode metadata or success when rebuilding fails. Context-aware ACP hosts propagate server cancellation through `ContextRebuildable`. Direct in-place `CovoAgent.Rebuild` calls that change model/provider now fail explicitly; embedding hosts should use `AgentRuntime.ReplaceContext`. The supported transition path requires the coordinated local covonaut SDK request-preview/strict-compaction APIs. The application now refuses Agent initialization with the unchanged published v1.1.7 (`GOWORK=off`), because registration identity protection is mandatory; publish/select the patched SDK before release.
 
+### Platform-independent ACP integration
+
+`covo-agent acp` is the platform-independent Agent entry point. Configure a
+provider/model with normal covo setup, then configure your ACP client to launch:
+
+```bash
+covo-agent acp
+# Optional isolated state and additional host-owned Skills:
+covo-agent acp --state-dir /private/path/covo-acp --skills-dir /path/to/skills
+```
+
+The client communicates using newline-delimited JSON-RPC over stdio and supplies
+an absolute workspace `cwd` through `session/new`, `session/load` or
+`session/resume`. Standard operation needs no platform API token, platform
+identity or private session metadata. The client owns process launch, workspace
+preparation, task scheduling and platform-specific completion/review workflows;
+covo owns model/tool execution and session state.
+
+Interoperability requires compatible ACP versions/capabilities **and a client
+that allows configuring an ACP Agent executable**. Implementing ACP does not add
+covo to a platform's hardcoded runtime picker. No platform-specific registration,
+polling or callback service is bundled; covo does not impersonate another Agent.
+
+`covo-agent acp` uses standard ACP session, prompt, permission and MCP messages.
+Model text/thinking and tool progress are streamed live. Text already sent from
+a failed/rejected attempt is not retracted; the terminal error/cancellation
+remains explicit, and rejected attempts do not become accepted conversation
+history. No private reset/retraction extension is required.
+`session/load` replays public conversation/tool history before replying;
+`session/resume` restores without replay. Internal system/task DATA is not replayed.
+Standard `configOptions` / `session/set_config_option` are supported alongside
+legacy model/mode methods. The `effort` selector appears only for supported
+model/provider controls; its selected value survives model/mode replacement
+when supported, forks and restarts. OpenAI-compatible requests carry the real
+reasoning control rather than only changing UI metadata.
+
+`session/fork` copies persisted rich history into an independent session without
+executing tools or the model. Source directory/approval grants and private host
+context are not inherited. `session/close` cancels/joins active work, saves history
+and releases the session; it remains resumable. `session/delete` removes history
+and metadata, never workspace files. Failures are explicit; interrupted or
+uncertain persistence must be reconciled rather than replayed.
+
+Standard `additionalDirectories` on new/load/resume/fork grants extra workspace
+roots through existing path checks (absolute existing directories, at most 16;
+filesystem/home roots and duplicates are rejected). Reconnecting replaces the
+previous client grants; omitted directories reset them. Ordinary permissions,
+hard denies and fresh-human checkpoints still apply.
+
+Images and embedded resources retain typed content through execution, persistence
+and replay instead of becoming attachment placeholders. Resource links remain
+references and do not silently read local files or bypass tool permissions.
+Malformed or unsupported input is rejected explicitly; audio is not advertised.
+The chosen provider/model must support the supplied content.
+Incremental history saves preserve rich payloads while retaining append semantics;
+ACP close/reconnect uses an atomic full snapshot replacement to avoid appending
+the same history again. Text and image resource blobs are supported; unsupported
+binary MIME types (including PDF) fail explicitly.
+Text `annotations.audience` is applied as well as preserved for replay:
+user-only text stays out of model requests and compaction, while assistant-only
+text supplies model context without becoming the human task or title input.
+Display-only prompts with no model-visible content are rejected explicitly.
+Recorded tool outcomes survive restart/fork; failed or cancelled tools replay as
+failed, not successful. Older rows without an outcome retain their legacy replay
+behavior because the actual result cannot be reconstructed reliably.
+Session index read/parse failures return a JSON-RPC error, not an empty or
+active-session-only list.
+
+ACP accepts qualified `provider:model` identifiers and preserves history through
+cross-provider replacement. `covo-agent acp --list-models` prints the configured
+catalog without creating a session. Session state uses `--state-dir` or
+`COVO_ACP_STATE_DIR`, independently of the selected CLI profile and HOME.
+
+ACP clients can supply ephemeral host options through `_meta.covo` on session
+creation and resume (`model`, `mode`, `systemPrompt`); this optional extension is
+not a requirement for ordinary clients. Standard `mcpServers` supports stdio and
+HTTP; legacy SSE is not advertised. Duplicate/global MCP names
+and failed host connections are explicit errors. MCP environment/header values
+stay in memory, not metadata files. Runtime briefs are delivered as named
+`covo_project_context` task DATA, independently of project instruction caps;
+briefs over **16,000 decoded UTF-8 bytes** are rejected, never truncated.
+
+Execution errors are JSON-RPC errors, cancellation returns `cancelled`, and
+missing sessions never silently become fresh sessions. Model-call usage includes
+observed failed/rejected attempts and is attributed by model; it does not claim
+provider-reported actual USD cost. Prompt usage follows ACP's draft end-turn shape; optional
+metadata retains model/cache detail. Standard `usage_update` reports estimated
+current request input (including selected tool schemas) as `used`, and the
+configured context window as `size`; it is separate from billed token totals.
+An optional estimate marker is included, unknown windows omit the update,
+and estimation failures are logged. Message/thinking `messageId` values survive
+restart/fork. Settled tool output includes standard text/image `content` and
+absolute file/workdir `locations`, also used in permission previews; presentation
+does not read files or grant access. Confirmed local text mutations emit complete
+standard `diff` content from mutation-owned before/after bytes, preserving BOM,
+line endings, null preimages for creation, and empty deletion text. These snapshots
+persist for identical restart/fork replay without entering model context or expanding
+normal tool text/offload. Binary or unknown final effects are omitted with warnings
+or explicit failure reports; partial patches show only known committed effects.
+ACP permission requests also include standard proposed `diff` content for these
+local mutations. Path/tool policy checks run first, followed by read-only versioned
+planning, one client approval, an independent recheck of all planned byte versions,
+and only then the actual mutation (including parent directory creation). Preview
+uses the same retained bytes/plan as execution; it performs no extra presentation
+reads. Denial/dismissal/cancellation writes nothing; changes while awaiting approval
+fail explicitly, including newly appearing files or a newer observation baseline.
+Invalid plans fail before asking. Proposed snapshots do not enter history/model
+context; only confirmed results persist. Binary paths retain ordinary approval
+without fake text diffs. Legacy TUI/headless approval timing remains unchanged;
+version-protected mutations remain local regular files only.
+Only single-use approval is offered; ordinary ACP
+approval does not bypass covo permission rules or fresh-human checkpoints.
+Queued turns retain their own request contexts: cancellation reaches active
+model/tool execution, and cancelled queued work is skipped before execution.
+
+The command catalog advertises only `/compact [focus]`, which uses the existing
+atomic compaction snapshot path without echoing or executing another task.
+Insufficient history reports an explicit no-progress error without replacing it.
+Commands accept human task text only: attachments and additional assistant-only
+context are rejected rather than silently discarded. Unknown slash names remain
+ordinary prompts; TUI and approval commands are not exposed.
+
+Clients declaring `clientCapabilities.session.compaction: {}` receive negotiated
+`compaction_update` notifications with stable operation IDs. Every started
+compaction reaches `completed`, `failed`, or `cancelled`, including successful
+no-ops; terminal summaries are text blocks or `null`. Other clients receive
+standard `session_info_update` with optional `io.covoyage/compaction` metadata.
+Successful generated summaries retain their ID and public summary in the atomic
+snapshot and replay on load, including after restart/fork. Failed/cancelled
+operations and no-ops without a generated summary are not invented as replay
+records, and internal summary scaffolding/acknowledgements are not shown.
+Summary streaming is not advertised; detached model-switch preparation does not
+emit this compaction lifecycle.
+
+Clients explicitly declaring `clientCapabilities.elicitation.form: {}` receive
+session/tool-bound `elicitation/create` requests for `ask_user` and `clarify`.
+Forms preserve option descriptions, defaults and native multi-selection; a
+separate optional custom-answer field permits free text alongside suggestions.
+Answers are validated without coercion. Missing/null form support, decline,
+dismissal and an empty accepted answer retain the tools' declared-default
+behavior (or fail without a default). Malformed answers, transport errors and
+Prompt cancellation never become defaults. An explicit `ask_user` question
+timeout can still use its default while the parent Prompt remains active.
+Credential-like questions are conservatively rejected, not sent as forms or
+silently defaulted. Form callbacks survive
+model/mode/effort replacement and do not grant tool permissions or satisfy
+fresh-human checkpoints.
+
+Clients explicitly declaring `clientCapabilities.elicitation.url: {}` can handle
+MCP 2025-11-25 URL `elicitation/create` requests and URL-required errors (`-32042`).
+The bridge supports stdio and HTTP POST SSE; stdio tool calls are serialized on
+each connection, and HTTP requests are bound to their original POST, not an
+arbitrary active call. Unassociated GET requests are rejected; GET/POST streams
+can deliver `notifications/elicitation/complete`. MCP advertises URL support at
+initialization, but a missing/unnegotiated interactive host fails explicitly.
+Server-originated MCP forms and other MCP protocol versions are not enabled.
+MCP server cancellation targets its original reverse-request ID, without
+cancelling an unrelated client request with the same numeric ID.
+
+`accept` means consent to navigation, **not authorization completion**. Only a
+completion notification from the original configured MCP connection produces
+ACP `elicitation/complete`, using its original opaque ACP ID; unknown/duplicate
+IDs are ignored. Original tool calls are never automatically retried. The trusted
+MCP service must verify that the initiating and completing authenticated users
+match and provide a public, non-preauthenticated workflow URL without credentials
+or personal data. Covo checks common unsafe URL forms, requires HTTPS except
+loopback development, and neither opens/prefetches pages nor obtains credentials.
+Clients must show the full URL and open it only after consent in a secure context
+inaccessible to language models. URL answer content is rejected; rejected/dismissed
+content is ignored. URLs and completion handles remain transient, including in
+URL-required error evidence (only byte count/hash are retained). Cancellation,
+connection closure and runtime replacement cannot produce false completion;
+outstanding interactions are bounded to 64 per connection.
+
+The patched SDK is required for these ACP capabilities. The unchanged published
+SDK is intentionally refused; publish/select the coordinated SDK before release.
+
+The local end-to-end test uses an independent standard JSON-RPC client, a mock
+LLM API and the real covo binary, with no platform imports or private metadata:
+
+```bash
+COVO_TEST_ACP_BINARY=/absolute/path/to/covo-agent \
+  go test ./internal/acp -run '^TestStandardACP.*ActualProcess$' -count=1 -v
+```
+
 ### Provider failures and bounded output recovery
 
 Native HTTP providers retain structured status, error code/type and Retry-After metadata. The shared SDK decision drives both model retry/failover and application recovery: confirmed quota/billing exhaustion is terminal, with no automatic account rotation or fallback; ordinary rate limits remain transient. Transport recovery allows at most **3 retries and 60 seconds of accumulated backoff wait** per model step/target chain, honoring Retry-After rather than retrying early. A requested delay beyond the remaining budget fails explicitly. Caller cancellation still interrupts waits; request/network timeout configuration is separate from the wait budget.

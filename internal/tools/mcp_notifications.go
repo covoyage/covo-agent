@@ -118,13 +118,18 @@ func (c *httpClient) startNotifications(connectCtx context.Context) error {
 		for {
 			if resp != nil {
 				err = readMCPSSE(resp.Body, func(data []byte) (bool, error) {
-					var message rpcResponse
+					var message mcpInbound
 					if err := json.Unmarshal(data, &message); err != nil {
 						return false, fmt.Errorf("parse MCP notification: %w", err)
 					}
-					if message.ID == nil {
+					if !message.hasID() {
 						c.observeNotification(message.Method)
+						c.urls.observe(message.Method, message.Params)
+					} else if message.Method != "" {
+						// A GET stream provides no originating request association.
+						c.respondToServer(message, nil)
 					}
+
 					return false, nil
 				})
 				resp.Body.Close()
@@ -154,4 +159,52 @@ func (c *httpClient) startNotifications(connectCtx context.Context) error {
 		}
 	}()
 	return nil
+}
+
+func (c *httpClient) ensureURLNotifications(ctx context.Context) error {
+	c.notificationMu.Lock()
+	defer c.notificationMu.Unlock()
+	c.mu.Lock()
+	started := c.streamCancel != nil
+	c.mu.Unlock()
+	if started || c.notificationAttempted {
+		return nil
+	}
+	if err := c.startNotifications(ctx); err != nil {
+		return err
+	}
+	c.notificationAttempted = true
+	return nil
+}
+
+func (c *stdioClient) respondToServer(message mcpInbound, call *mcpURLCall) {
+	call, finish := c.urls.bindServerCall(message, call)
+	go func() {
+		defer finish()
+		data, err := c.urls.inbound(message, call)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err == nil {
+			err = c.writeRPC(ctx, data)
+		}
+		if err != nil {
+			slog.Warn("MCP stdio server-request response failed", "error", security.ErrorSummary(err))
+		}
+	}()
+}
+
+func (c *httpClient) respondToServer(message mcpInbound, call *mcpURLCall) {
+	call, finish := c.urls.bindServerCall(message, call)
+	go func() {
+		defer finish()
+		data, err := c.urls.inbound(message, call)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err == nil {
+			err = c.postHTTPMessage(ctx, data)
+		}
+		if err != nil {
+			slog.Warn("MCP HTTP server-request response failed", "error", security.ErrorSummary(err))
+		}
+	}()
 }

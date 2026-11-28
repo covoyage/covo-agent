@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/evolution"
+	"github.com/covoyage/covo-agent/internal/tools/planning"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -100,18 +101,14 @@ func TestAskUserTimeoutUsesDefault(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}
-	// timeout_seconds=1 with a callback that waits on ctx.Done would block for
-	// a second; instead use a pre-cancelled context to exercise the path fast.
 	tool := buildAskUserTool(cb)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	m, err := tool.Func(ctx, json.RawMessage(`{"question":"q","default":"d"}`))
+	m, err := tool.Func(context.Background(), json.RawMessage(`{"question":"q","default":"d","timeout_seconds":1}`))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	res := m.(map[string]any)
 	if res["response"] != "d" {
-		t.Fatalf("response = %q, want default on cancelled ctx", res["response"])
+		t.Fatalf("response = %q, want default on question timeout", res["response"])
 	}
 }
 
@@ -121,6 +118,21 @@ func TestAskUserRequiresQuestion(t *testing.T) {
 	}, `{"question":"   "}`)
 	if err == nil {
 		t.Fatal("expected error for empty question")
+	}
+}
+
+func TestAskUserCancellationAndProtocolFailureDoNotUseDefault(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tool := buildAskUserTool(nil)
+	if out, err := tool.Func(ctx, json.RawMessage(`{"question":"q","default":"d"}`)); !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatalf("cancellation became a default: %#v %v", out, err)
+	}
+	tool = buildAskUserQuestionTool(func(context.Context, Question) (QuestionAnswer, error) {
+		return QuestionAnswer{}, planning.QuestionError{Err: errors.New("invalid client response")}
+	})
+	if out, err := tool.Func(context.Background(), json.RawMessage(`{"question":"q","default":"d"}`)); err == nil || out != nil {
+		t.Fatalf("protocol failure became a default: %#v %v", out, err)
 	}
 }
 

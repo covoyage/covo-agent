@@ -28,6 +28,10 @@ type ClarifyResult struct {
 }
 
 func BuildClarifyTool(ask AskFunc) *agentcore.Tool {
+	return BuildClarifyQuestionTool(LegacyQuestion(ask))
+}
+
+func BuildClarifyQuestionTool(ask QuestionFunc) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "clarify",
 		Description: strings.Join([]string{
@@ -116,28 +120,36 @@ func BuildClarifyTool(ask AskFunc) *agentcore.Tool {
 				params.Options = params.Options[:4]
 			}
 
-			opts := params.Choices
-			if len(opts) == 0 {
-				for _, o := range params.Options {
-					if label := strings.TrimSpace(o.Label); label != "" {
-						opts = append(opts, label)
+			opts := params.Options
+			if len(params.Choices) > 0 {
+				opts = nil
+				for _, label := range params.Choices {
+					opts = append(opts, ClarifyOption{Label: label})
+				}
+			} else {
+				opts = nil
+				for _, option := range params.Options {
+					if label := strings.TrimSpace(option.Label); label != "" {
+						opts = append(opts, ClarifyOption{Label: label, Description: option.Description})
 					}
 				}
 			}
 
-			question := params.Question
-			if params.Header != "" {
-				question = "[" + params.Header + "] " + question
-			}
-
-			answer := ""
+			answer := QuestionAnswer{}
 			var err error
 			if ask != nil {
-				answer, err = ask(ctx, question, opts, params.DefaultChoice)
+				answer, err = ask(ctx, Question{Text: params.Question, Header: params.Header, Options: opts,
+					Default: params.DefaultChoice, MultiSelect: params.MultiSelect})
 			} else {
 				err = fmt.Errorf("no interactive user available")
 			}
-			if err != nil || strings.TrimSpace(answer) == "" {
+			if failure := QuestionFailure(ctx, err); failure != nil {
+				return nil, fmt.Errorf("clarify: %w", failure)
+			}
+			if answer.Text == "" && len(answer.Selections) > 0 {
+				answer.Text = strings.Join(answer.Selections, ", ")
+			}
+			if err != nil || strings.TrimSpace(answer.Text) == "" {
 				if params.DefaultChoice != "" {
 					return map[string]any{
 						"response":     params.DefaultChoice,
@@ -151,11 +163,15 @@ func BuildClarifyTool(ask AskFunc) *agentcore.Tool {
 				return nil, fmt.Errorf("clarify: no answer provided and no default_choice given")
 			}
 
-			return map[string]any{
-				"response":     strings.TrimSpace(answer),
+			result := map[string]any{
+				"response":     strings.TrimSpace(answer.Text),
 				"used_default": false,
 				"question":     params.Question,
-			}, nil
+			}
+			if params.MultiSelect && len(answer.Selections) > 0 {
+				result["responses"] = append([]string(nil), answer.Selections...)
+			}
+			return result, nil
 		},
 	}
 }

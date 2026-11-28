@@ -47,6 +47,7 @@ type plannedPatchOp struct {
 	path, destination         string
 	before, after, destBefore FileVersion
 	content                   []byte
+	beforeContent             []byte
 }
 type simulatedPatchFile struct {
 	version FileVersion
@@ -113,7 +114,7 @@ func preparePatch(ctx context.Context, ops []patchOp, workspace string) ([]plann
 		if err != nil {
 			return nil, i, err
 		}
-		entry := plannedPatchOp{op: op, path: path, destination: destination, before: before.version}
+		entry := plannedPatchOp{op: op, path: path, destination: destination, before: before.version, beforeContent: before.content}
 		switch op.op {
 		case patchAdd:
 			entry.content = []byte(extractAddContent(op.hunks))
@@ -242,6 +243,7 @@ func executePatchPlan(ctx context.Context, report *patchReport, plan []plannedPa
 			outcome.Status = "failed"
 			if started {
 				outcome.Status = "unknown"
+				omitFileDiffs(ctx, paths)
 			}
 			outcome.Error = err.Error()
 			InvalidateFileVersions(ctx, paths)
@@ -252,6 +254,12 @@ func executePatchPlan(ctx context.Context, report *patchReport, plan []plannedPa
 		}
 		report.Outcomes[i].Status = "completed"
 		CommitFileVersion(ctx, entry.path, entry.after)
+		if entry.op.op == patchMove {
+			recordFileDiff(ctx, entry.path, entry.beforeContent, true, nil, false)
+			recordFileDiff(ctx, entry.destination, nil, false, entry.beforeContent, true)
+		} else {
+			recordFileDiff(ctx, entry.path, entry.beforeContent, entry.before.Exists, entry.content, entry.after.Exists)
+		}
 		switch entry.op.op {
 		case patchAdd:
 			if entry.before.Exists {
@@ -290,6 +298,19 @@ func applyVersionedPatch(ctx context.Context, ops []patchOp, workspace string) (
 		if err != nil {
 			report.Outcomes[index].Status = "failed"
 			report.Outcomes[index].Error = "no files modified: " + err.Error()
+			return &patchReportError{report: report, cause: err}
+		}
+		previewCtx, preview := newMutationPreview(ctx)
+		for _, entry := range plan {
+			if entry.op.op == patchMove {
+				recordFileDiff(previewCtx, entry.path, entry.beforeContent, true, nil, false)
+				recordFileDiff(previewCtx, entry.destination, nil, false, entry.beforeContent, true)
+			} else {
+				recordFileDiff(previewCtx, entry.path, entry.beforeContent, entry.before.Exists, entry.content, entry.after.Exists)
+			}
+		}
+		if err := approveMutation(ctx, preview); err != nil {
+			report.Phase = "approval"
 			return &patchReportError{report: report, cause: err}
 		}
 		return executePatchPlan(ctx, report, plan, mutatePatchFile)

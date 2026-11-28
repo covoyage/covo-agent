@@ -316,6 +316,10 @@ func (s *Store) Save(ctx context.Context, key string, snap agentcore.StateSnapsh
 		for i, msg := range snap.Messages {
 			seq := maxSeq + int64(i) + 1
 			content := msg.Content
+			payload, err := json.Marshal(msg)
+			if err != nil {
+				return fmt.Errorf("encode persisted message: %w", err)
+			}
 			tcJSON, err := json.Marshal(msg.ToolCalls)
 			if err != nil {
 				return fmt.Errorf("encode tool calls: %w", err)
@@ -326,9 +330,9 @@ func (s *Store) Save(ctx context.Context, key string, snap agentcore.StateSnapsh
 			}
 
 			if _, err := tx.ExecContext(ctx, `
-			INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, key, seq, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON)); err != nil {
+			INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count, payload_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, key, seq, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON), string(payload)); err != nil {
 				return fmt.Errorf("insert message seq=%d: %w", seq, err)
 			}
 		}
@@ -372,13 +376,13 @@ func (s *Store) Load(ctx context.Context, key string) (agentcore.StateSnapshot, 
 		if payload.Valid {
 			var full agentcore.Message
 			if err := json.Unmarshal([]byte(payload.String), &full); err != nil {
-				return snap, fmt.Errorf("decode transition message %d: %w", seq, err)
+				return snap, fmt.Errorf("decode persisted message %d: %w", seq, err)
 			}
 			if err := json.Unmarshal([]byte(tcStr), &m.ToolCalls); err != nil {
-				return snap, fmt.Errorf("decode indexed transition tool calls %d: %w", seq, err)
+				return snap, fmt.Errorf("decode indexed persisted tool calls %d: %w", seq, err)
 			}
 			if full.Role != m.Role || full.Content != m.Content || full.Name != m.Name || full.ToolCallID != m.ToolCallID || !slices.Equal(full.ToolCalls, m.ToolCalls) {
-				return snap, fmt.Errorf("transition message %d disagrees with indexed fields", seq)
+				return snap, fmt.Errorf("persisted message %d disagrees with indexed fields", seq)
 			}
 			m = full
 		}
@@ -528,6 +532,10 @@ func (s *Store) AppendMessage(ctx context.Context, sessionID string, msg agentco
 	defer s.mu.Unlock()
 
 	content := msg.Content
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("encode persisted message: %w", err)
+	}
 	tcJSON, err := json.Marshal(msg.ToolCalls)
 	if err != nil {
 		return fmt.Errorf("encode tool calls: %w", err)
@@ -552,9 +560,9 @@ func (s *Store) AppendMessage(ctx context.Context, sessionID string, msg agentco
 		}
 
 		_, err := tx.ExecContext(ctx, `
-		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, sessionID, maxSeq+1, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON))
+		INSERT INTO messages (session_id, seq, role, content, tool_name, tool_call_id, tool_calls, token_count, payload_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sessionID, maxSeq+1, msg.Role, content, msg.Name, msg.ToolCallID, string(tcJSON), len(blocksJSON), string(payload))
 		if err != nil {
 			return fmt.Errorf("append message: %w", err)
 		}

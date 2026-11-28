@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -350,7 +351,17 @@ func (ca *CovoAgent) runObservedCore(ctx context.Context, input string) (output 
 			ca.requestObserver.AfterAgentRun(ctx, nil, output, observedErr)
 		}
 	}()
-	output, err = ca.core.Run(ctx, input)
+	if message, ok := ctx.Value(promptMessageKey{}).(agentcore.Message); ok {
+		core, supported := any(ca.core).(interface {
+			RunWithMessage(context.Context, agentcore.Message) (string, error)
+		})
+		if !supported {
+			return "", fmt.Errorf("rich prompts require the coordinated covonaut ACP SDK")
+		}
+		output, err = core.RunWithMessage(ctx, message)
+	} else {
+		output, err = ca.core.Run(ctx, input)
+	}
 	returned = true
 	return output, err
 }

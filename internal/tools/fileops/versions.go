@@ -1,6 +1,7 @@
 package fileops
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -36,6 +37,10 @@ func ResolveFilePath(path, cwd string) string {
 func CanonicalFilePath(path, cwd string) string { return getFileMutexKey(ResolveFilePath(path, cwd)) }
 
 func CurrentFileVersion(path string) (FileVersion, error) {
+	return currentFileVersion(path, nil)
+}
+
+func currentFileVersion(path string, capture io.Writer) (FileVersion, error) {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return FileVersion{}, nil
@@ -56,7 +61,11 @@ func CurrentFileVersion(path string) (FileVersion, error) {
 		return FileVersion{}, fmt.Errorf("cannot fingerprint regular file %s: %v", path, err)
 	}
 	hash := sha256.New()
-	size, err := io.Copy(hash, file)
+	var source io.Reader = file
+	if capture != nil {
+		source = io.TeeReader(file, capture)
+	}
+	size, err := io.Copy(hash, source)
 	if err != nil {
 		return FileVersion{}, err
 	}
@@ -110,20 +119,35 @@ func InvalidateFileVersions(ctx context.Context, paths []string) {
 	}
 }
 func CheckCurrentFileVersion(ctx context.Context, path string) (FileVersion, error) {
+	version, _, err := checkCurrentFileSnapshot(ctx, path, false)
+	return version, err
+}
+
+func checkCurrentFileSnapshot(ctx context.Context, path string, capture bool) (FileVersion, []byte, error) {
 	if err := ctx.Err(); err != nil {
-		return FileVersion{}, err
+		return FileVersion{}, nil, err
 	}
 	if guard, ok := guardFromContext(ctx).(interface{ ValidatePath(string) error }); ok {
 		if err := guard.ValidatePath(path); err != nil {
-			return FileVersion{}, err
+			return FileVersion{}, nil, err
 		}
 	}
-	version, err := CurrentFileVersion(path)
+	var content bytes.Buffer
+	var destination io.Writer
+	if capture {
+		destination = &content
+	}
+	version, err := currentFileVersion(path, destination)
 	if err != nil {
 		InvalidateFileVersions(ctx, []string{path})
-		return version, err
+		return version, nil, err
 	}
-	return version, CheckFileVersion(ctx, path, version)
+	if scope := mutationApprovalFromContext(ctx); scope != nil {
+		if _, found := scope.expected[path]; !found {
+			scope.expected[path] = version
+		}
+	}
+	return version, content.Bytes(), CheckFileVersion(ctx, path, version)
 }
 
 // Called inside the same locks used by the native SDK mutating tool.
@@ -142,6 +166,7 @@ func RunVersionedSDKMutation(ctx context.Context, name string, args json.RawMess
 		}
 	}
 	before := make([]FileVersion, len(paths))
+	snapshots := make([][]byte, len(paths))
 	for i, path := range paths {
 		if name == "move" || name == "delete" || name == "delete_file" {
 			info, err := os.Lstat(path)
@@ -152,14 +177,45 @@ func RunVersionedSDKMutation(ctx context.Context, name string, args json.RawMess
 				return nil, fmt.Errorf("versioned move/delete refuses symbolic-link paths: %s", path)
 			}
 		}
-		version, err := CheckCurrentFileVersion(ctx, path)
+		version, content, err := checkCurrentFileSnapshot(ctx, path, (diffCollector(ctx) != nil || mutationApprovalFromContext(ctx) != nil) && isSnapshotMutation(name))
 		if err != nil {
 			return nil, err
 		}
 		before[i] = version
+		snapshots[i] = content
+	}
+	if isSnapshotMutation(name) {
+		previewCtx, preview := newMutationPreview(ctx)
+		switch name {
+		case "write", "write_file":
+			var input struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(args, &input); err != nil {
+				return nil, err
+			}
+			if len(paths) == 1 {
+				recordFileDiff(previewCtx, paths[0], snapshots[0], before[0].Exists, []byte(input.Content), true)
+			}
+		case "move":
+			if len(paths) == 2 {
+				recordFileDiff(previewCtx, paths[0], snapshots[0], before[0].Exists, nil, false)
+				recordFileDiff(previewCtx, paths[1], snapshots[1], before[1].Exists, snapshots[0], true)
+			}
+		case "delete", "delete_file":
+			for i, path := range paths {
+				recordFileDiff(previewCtx, path, snapshots[i], before[i].Exists, nil, false)
+			}
+		}
+		if err := approveMutation(ctx, preview); err != nil {
+			return nil, err
+		}
 	}
 	result, err := run()
 	if err != nil {
+		if MutationNotStarted(err) {
+			return result, err
+		}
 		InvalidateFileVersions(ctx, paths)
 		return result, fmt.Errorf("file mutation failed; effects may be incomplete; reread affected paths before retrying: %w", err)
 	}
@@ -174,15 +230,19 @@ func RunVersionedSDKMutation(ctx context.Context, name string, args json.RawMess
 		}
 		if len(paths) == 1 {
 			CommitFileVersion(ctx, paths[0], BytesVersion([]byte(input.Content)))
+			recordFileDiff(ctx, paths[0], snapshots[0], before[0].Exists, []byte(input.Content), true)
 		}
 	case "move":
 		if len(paths) == 2 {
 			CommitFileVersion(ctx, paths[0], FileVersion{})
 			CommitFileVersion(ctx, paths[1], before[0])
+			recordFileDiff(ctx, paths[0], snapshots[0], before[0].Exists, nil, false)
+			recordFileDiff(ctx, paths[1], snapshots[1], before[1].Exists, snapshots[0], true)
 		}
 	case "delete", "delete_file":
-		for _, path := range paths {
+		for i, path := range paths {
 			CommitFileVersion(ctx, path, FileVersion{})
+			recordFileDiff(ctx, path, snapshots[i], before[i].Exists, nil, false)
 		}
 	}
 	return result, nil

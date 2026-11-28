@@ -5,6 +5,7 @@ import (
 
 	"github.com/covoyage/covo-agent/internal/agent"
 	agenttools "github.com/covoyage/covo-agent/internal/tools"
+	"github.com/covoyage/covonaut/agentcore"
 )
 
 func TestAgentFactoryPreservesBaseAndAppliesRequest(t *testing.T) {
@@ -124,5 +125,24 @@ func TestAgentFactoryOverlaysExtraWorkspaceRoots(t *testing.T) {
 	got = factory.Config(AgentRequest{})
 	if len(got.ExtraWorkspaceRoots) != 1 || got.ExtraWorkspaceRoots[0] != "/tmp/extra-b" {
 		t.Fatalf("updated ExtraWorkspaceRoots = %v", got.ExtraWorkspaceRoots)
+	}
+}
+
+func TestAgentFactoryThinkingOverridesAreIndependent(t *testing.T) {
+	base := &agentcore.ThinkingConfig{Effort: agentcore.ThinkingEffortLow}
+	factory := NewAgentFactory(agent.CovoAgentConfig{ThinkingCfg: base}, nil)
+	base.Effort = agentcore.ThinkingEffortHigh
+	first := factory.Config(AgentRequest{})
+	if first.ThinkingCfg.Effort != agentcore.ThinkingEffortLow {
+		t.Fatal("base thinking config was not cloned")
+	}
+	override := &agentcore.ThinkingConfig{Effort: agentcore.ThinkingEffortHigh}
+	second := factory.Config(AgentRequest{ThinkingCfg: override})
+	override.Effort = agentcore.ThinkingEffortLow
+	if second.ThinkingCfg.Effort != agentcore.ThinkingEffortHigh {
+		t.Fatal("request thinking config was not cloned")
+	}
+	if factory.Config(AgentRequest{}).ThinkingCfg.Effort != agentcore.ThinkingEffortLow {
+		t.Fatal("thinking override mutated the factory baseline")
 	}
 }

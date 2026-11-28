@@ -19,6 +19,14 @@ func (s *Store) ReplaceCompactionSnapshot(ctx context.Context, id string, snapsh
 	return s.replaceSnapshot(ctx, id, snapshot)
 }
 
+func (s *Store) ReplaceForkSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
+	return s.replaceSnapshot(ctx, id, snapshot)
+}
+
+func (s *Store) ReplaceACPSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
+	return s.replaceSnapshot(ctx, id, snapshot)
+}
+
 func (s *Store) replaceSnapshot(ctx context.Context, id string, snapshot agentcore.StateSnapshot) error {
 	if id == "" {
 		return fmt.Errorf("snapshot session ID is required")

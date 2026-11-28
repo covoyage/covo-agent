@@ -124,6 +124,7 @@ type CovoAgent struct {
 	pendingPattern           string // key/description of last pending approval, read by TUI
 	titleGenerated           bool
 	permissionChecker        func(ctx context.Context, toolName string, args []byte) bool
+	plannedPermissionChecker func(context.Context, string, []byte, json.RawMessage) bool
 	humanCheckpointRequester approval.HumanCheckpointRequester
 	preEditDiffChecker       func(ctx context.Context, toolName, filePath, diffText string) bool
 	lspManager               *lsp.Manager
@@ -1155,7 +1156,10 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 
 	// Auto-connect MCP servers defined in config.
 	if len(cfg.MCPServers) > 0 && ca.agentTools != nil {
-		ca.agentTools.AutoConnectMCPServers(context.Background(), cfg.MCPServers)
+		if err := ca.agentTools.AutoConnectMCPServers(context.Background(), cfg.MCPServers); err != nil {
+			ca.Close()
+			return nil, err
+		}
 	}
 
 	// Claude Code protocol: fire SessionStart once the session is set up.
@@ -1793,6 +1797,9 @@ func (ca *CovoAgent) Close() {
 	if ca.core != nil {
 		ca.core.Close()
 	}
+	if ca.agentTools != nil {
+		ca.agentTools.CloseMCPConnections()
+	}
 	if ca.rolloutRecorder != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := ca.rolloutRecorder.Flush(ctx); err != nil {
@@ -1989,6 +1996,9 @@ func (ca *CovoAgent) State() *agentcore.AgentState {
 // callers wait instead of failing when a turn is already in flight. A
 // different owner is still rejected by the lease.
 func (ca *CovoAgent) runQueued(ctx context.Context, mode CommandMode, input string, run func(context.Context, string) (string, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if ca == nil || ca.commands == nil || run == nil {
 		if err := ca.acquireLease(); err != nil {
 			return "", err
@@ -2000,7 +2010,7 @@ func (ca *CovoAgent) runQueued(ctx context.Context, mode CommandMode, input stri
 	if owner == "" {
 		owner = string(SurfaceTerminal)
 	}
-	cmd := ca.commands.Enqueue(owner, mode, commandPriorityFor(mode), input)
+	cmd := ca.commands.EnqueueContext(ctx, owner, mode, commandPriorityFor(mode), input)
 	if !ca.commands.tryStartWorker() {
 		return cmd.Wait(ctx)
 	}
@@ -2024,6 +2034,10 @@ func (ca *CovoAgent) drainCommands(run func(context.Context, string) (string, er
 		if err != nil || cmd == nil {
 			return
 		}
+		if err := cmd.ctx.Err(); err != nil {
+			cmd.finish("", err)
+			continue
+		}
 		if _, claimErr := ca.lease.Claim(cmd.Owner); claimErr != nil {
 			cmd.finish("", claimErr)
 			continue
@@ -2032,7 +2046,7 @@ func (ca *CovoAgent) drainCommands(run func(context.Context, string) (string, er
 			cmd.finish("", beginErr)
 			continue
 		}
-		out, runErr := run(context.Background(), cmd.Input)
+		out, runErr := run(cmd.ctx, cmd.Input)
 		ca.lease.end()
 		cmd.finish(out, runErr)
 		if ca.commands.Len() == 0 {

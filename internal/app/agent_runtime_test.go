@@ -86,6 +86,7 @@ func TestAgentRuntimeReplaceWithoutStateStartsFresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create initial agent: %v", err)
 	}
+
 	initial.Core().State().AddMessage(agentcore.Message{Role: agentcore.RoleUser, Content: "discard me"})
 	runtime := NewAgentRuntime(factory, initial)
 
@@ -108,5 +109,31 @@ func TestAgentRuntimeReplaceWithoutStateStartsFresh(t *testing.T) {
 	}
 	if _, err := runtime.Replace(request, false); err == nil || runtime.Current() != nil {
 		t.Fatal("closed runtime was reopened by a late submission")
+	}
+}
+
+func TestAgentRuntimeReplacementDoesNotDeleteTransferredEmptySession(t *testing.T) {
+	home := t.TempDir()
+	factory := NewAgentFactory(agent.CovoAgentConfig{HomeDir: home, WorkingDir: t.TempDir()}, nil)
+	request := AgentRequest{Mode: agent.ModeGeneral, Provider: &runtimeTestProvider{}, ProviderName: "test", Model: "test"}
+	initial, err := factory.New(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "empty-transferred-session"
+	if err := initial.SessionManager().EnsureSessionRow(t.Context(), sessionID, initial.WorkDir()); err != nil {
+		initial.Close()
+		t.Fatal(err)
+	}
+	initial.SessionManager().SetCurrentSessionID(sessionID)
+	runtime := NewAgentRuntime(factory, initial)
+	defer runtime.Close()
+	replaced, err := runtime.ReplaceContext(t.Context(), request, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exists, err := replaced.Agent.SessionManager().Store().Has(t.Context(), sessionID)
+	if err != nil || !exists || replaced.Agent.SessionManager().CurrentID() != sessionID {
+		t.Fatalf("closing old agent deleted transferred empty session: exists=%v err=%v", exists, err)
 	}
 }

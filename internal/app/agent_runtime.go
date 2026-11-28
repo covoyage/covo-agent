@@ -187,6 +187,9 @@ func (runtime *AgentRuntime) ReplaceContext(ctx context.Context, request AgentRe
 		runtime.core.Store(newCore)
 		published = true
 		if old != nil && old != replacement {
+			if id := old.SessionManager().CurrentID(); id != "" && id == replacement.SessionManager().CurrentID() {
+				old.SessionManager().SetCurrentSessionID("")
+			}
 			old.Close()
 		}
 

@@ -319,7 +319,11 @@ func extractLastUserInstruction(msgs []agentcore.Message) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == agentcore.RoleUser && msgs[i].Type == agentcore.MessageTypeStandard &&
 			!contextdata.IsSource(msgs[i].Name) {
-			content := strings.TrimSpace(msgs[i].Content)
+			content := msgs[i].Content
+			if input, supported := any(msgs[i]).(interface{ UserInputText() string }); supported {
+				content = input.UserInputText()
+			}
+			content = strings.TrimSpace(content)
 			const maxLen = 200
 			content = truncateRunes(content, maxLen, "…")
 			return content

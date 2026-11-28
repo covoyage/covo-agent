@@ -3,10 +3,12 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/covoyage/covo-agent/internal/tools/planning"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -16,12 +18,20 @@ import (
 // is present (headless/cron/oneshot) or the user declines to answer.
 type AskUserFunc func(ctx context.Context, question string, options []string, defaultValue string) (string, error)
 
+type Question = planning.Question
+type QuestionAnswer = planning.QuestionAnswer
+type QuestionFunc = planning.QuestionFunc
+
 // buildAskUserTool returns the ask_user tool, which lets the agent ask the
 // user a structured question (optionally with suggested answers) and block
 // until an answer is received. This complements human_handoff (free-form
 // input) with a decision-oriented interface: the model enumerates options and
 // a default, so headless/cron runs can proceed without a human present.
 func buildAskUserTool(callback AskUserFunc) *agentcore.Tool {
+	return buildAskUserQuestionTool(planning.LegacyQuestion(planning.AskFunc(callback)))
+}
+
+func buildAskUserQuestionTool(callback QuestionFunc) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "ask_user",
 		Description: strings.Join([]string{
@@ -77,23 +87,33 @@ func buildAskUserTool(callback AskUserFunc) *agentcore.Tool {
 				return nil, fmt.Errorf("question is required")
 			}
 
+			parent := ctx
 			if params.TimeoutSeconds > 0 {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, time.Duration(params.TimeoutSeconds)*time.Second)
 				defer cancel()
 			}
 
-			answer := ""
+			answer := QuestionAnswer{}
 			var err error
 			if callback != nil {
-				answer, err = callback(ctx, params.Question, params.Options, params.Default)
+				var options []planning.ClarifyOption
+				for _, label := range params.Options {
+					options = append(options, planning.ClarifyOption{Label: label})
+				}
+				answer, err = callback(ctx, Question{Text: params.Question, Options: options, Default: params.Default})
 			} else {
 				err = fmt.Errorf("no interactive user available")
 			}
 
-			// Fall back to the default when the user is unavailable, skipped
-			// the question, or the interaction failed.
-			if err != nil || strings.TrimSpace(answer) == "" {
+			localTimeout := params.TimeoutSeconds > 0 && ctx.Err() == context.DeadlineExceeded && parent.Err() == nil &&
+				(err == nil || errors.Is(err, context.DeadlineExceeded))
+			if !localTimeout {
+				if failure := planning.QuestionFailure(parent, err); failure != nil {
+					return nil, fmt.Errorf("ask_user: %w", failure)
+				}
+			}
+			if err != nil || localTimeout || strings.TrimSpace(answer.Text) == "" {
 				if params.Default != "" {
 					return map[string]any{
 						"response":     params.Default,
@@ -107,7 +127,7 @@ func buildAskUserTool(callback AskUserFunc) *agentcore.Tool {
 			}
 
 			return map[string]any{
-				"response":     strings.TrimSpace(answer),
+				"response":     strings.TrimSpace(answer.Text),
 				"used_default": false,
 			}, nil
 		},

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"maps"
 	"os"
 	"strings"
 
@@ -17,6 +18,7 @@ type AgentRequest struct {
 	ProviderName   string
 	Model          string
 	ContextLength  int64
+	ThinkingCfg    *agentcore.ThinkingConfig
 	ToolNameFilter func(string) bool
 	// SystemPromptSuffix is appended to the agent's system prompt for this
 	// request only (e.g. cron jobs instructing the agent to load skills).
@@ -41,6 +43,9 @@ func (factory *AgentFactory) Config(request AgentRequest) agent.CovoAgentConfig 
 	config.ProviderName = request.ProviderName
 	config.Model = request.Model
 	config.ModelContextLength = request.ContextLength
+	if request.ThinkingCfg != nil {
+		config.ThinkingCfg = agentcore.CloneThinkingConfig(request.ThinkingCfg)
+	}
 	config.ToolNameFilter = request.ToolNameFilter
 	if request.SystemPromptSuffix != "" {
 		config.AppendSystemPrompt = strings.TrimSpace(
@@ -76,6 +81,7 @@ func (factory *AgentFactory) New(request AgentRequest) (*agent.CovoAgent, error)
 
 func cloneAgentConfig(config agent.CovoAgentConfig) agent.CovoAgentConfig {
 	cloned := config
+	cloned.ThinkingCfg = agentcore.CloneThinkingConfig(config.ThinkingCfg)
 	cloned.LifecycleHooks = append([]agentcore.LifecycleHook(nil), config.LifecycleHooks...)
 	cloned.ProviderMiddlewares = append([]agent.ProviderMiddleware(nil), config.ProviderMiddlewares...)
 	cloned.SkillURLs = append([]string(nil), config.SkillURLs...)
@@ -92,6 +98,8 @@ func cloneAgentConfig(config agent.CovoAgentConfig) agent.CovoAgentConfig {
 		for name, server := range config.MCPServers {
 			server.Args = append([]string(nil), server.Args...)
 			server.Env = append([]string(nil), server.Env...)
+			server.EnvValues = maps.Clone(server.EnvValues)
+			server.Headers = maps.Clone(server.Headers)
 			server.AlwaysDirectTools = append([]string(nil), server.AlwaysDirectTools...)
 			cloned.MCPServers[name] = server
 		}

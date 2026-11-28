@@ -162,6 +162,11 @@ func BuildEditBlockTool() *agentcore.Tool {
 
 				newText := applyEdits(originalText, matches)
 
+				previewCtx, preview := newMutationPreview(ctx)
+				recordFileDiff(previewCtx, path, content, true, []byte(newText), true)
+				if err := approveMutation(ctx, preview); err != nil {
+					return err
+				}
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -170,6 +175,7 @@ func BuildEditBlockTool() *agentcore.Tool {
 					return fmt.Errorf("write file: %w", err)
 				}
 				CommitFileVersion(ctx, path, BytesVersion([]byte(newText)))
+				recordFileDiff(ctx, path, content, true, []byte(newText), true)
 				notifyAfterWrite(path, "edit_block", "")
 
 				diff := generateEditDiff(originalText, newText)

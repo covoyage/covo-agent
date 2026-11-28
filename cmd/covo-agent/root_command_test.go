@@ -52,6 +52,15 @@ func TestHostedConfigurationSelectionBeforeInitialization(t *testing.T) {
 	}
 }
 
+func TestRootCommandHasNoPlatformRuntimeService(t *testing.T) {
+	root := newRootCommand()
+	for _, cmd := range root.Commands() {
+		if cmd.Name() == "multica" {
+			t.Fatal("platform-specific runtime service must not be registered")
+		}
+	}
+}
+
 func TestRootCommandLanguageAlias(t *testing.T) {
 	root := newRootCommand()
 	cmd, _, err := root.Find([]string{"lang"})

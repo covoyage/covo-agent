@@ -26,8 +26,10 @@ import (
 )
 
 type MCPStore struct {
-	mu      sync.Mutex
-	servers map[string]*mcpServer
+	mu           sync.Mutex
+	servers      map[string]*mcpServer
+	urlCallbacks mcpURLCallbacks
+	closed       bool
 }
 
 type mcpDiscoveryGuardKey struct{}
@@ -96,6 +98,11 @@ func (s *MCPStore) AutoConnect(ctx context.Context, name, command string, args [
 		return 0, fmt.Errorf("list tools: %w", err)
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		client.Close()
+		return 0, fmt.Errorf("MCP connection owner is closed")
+	}
 	previous := s.servers[name]
 	s.servers[name] = server
 	s.mu.Unlock()
@@ -106,6 +113,29 @@ func (s *MCPStore) AutoConnect(ctx context.Context, name, command string, args [
 	server.toolsMu.RLock()
 	defer server.toolsMu.RUnlock()
 	return len(server.tools), nil
+}
+
+func (s *MCPStore) AutoConnectConfigured(ctx context.Context, name string, cfg MCPConfig) (int, error) {
+	env := make(map[string]string, len(cfg.Env)+len(cfg.EnvValues))
+	for _, name := range cfg.Env {
+		if value, ok := os.LookupEnv(name); ok {
+			env[name] = value
+		}
+	}
+	for name, value := range cfg.EnvValues {
+		env[name] = value
+	}
+	result, err := handleConnect(ctx, s, mcpConnectParams{Name: name, Command: cfg.Command,
+		Args: cfg.Args, Env: env, Timeout: cfg.Timeout, Transport: cfg.Transport,
+		Endpoint: cfg.Endpoint, Headers: cfg.Headers})
+	if err != nil {
+		return 0, err
+	}
+	count, ok := result["tool_count"].(int)
+	if !ok {
+		return 0, fmt.Errorf("MCP connection returned invalid tool count")
+	}
+	return count, nil
 }
 
 type mcpServer struct {
@@ -262,20 +292,24 @@ type stdioClient struct {
 	closeMu          sync.Mutex
 	closed           bool
 	toolListRevision atomic.Uint64
+	urls             mcpURLRouter
 }
 
 type httpClient struct {
-	endpoint         string
-	httpCli          *http.Client
-	sessionID        string
-	mu               sync.Mutex
-	nextID           int64
-	closeMu          sync.Mutex
-	closed           bool
-	headers          map[string]string
-	toolListRevision atomic.Uint64
-	streamCancel     context.CancelFunc
-	protocolVersion  string
+	endpoint              string
+	httpCli               *http.Client
+	sessionID             string
+	mu                    sync.Mutex
+	nextID                int64
+	closeMu               sync.Mutex
+	closed                bool
+	headers               map[string]string
+	toolListRevision      atomic.Uint64
+	streamCancel          context.CancelFunc
+	protocolVersion       string
+	urls                  mcpURLRouter
+	notificationMu        sync.Mutex
+	notificationAttempted bool
 }
 
 type rpcRequest struct {
@@ -294,8 +328,9 @@ type rpcResponse struct {
 }
 
 type rpcError struct {
-	Code     int    `json:"code"`
-	Message  string `json:"message"`
+	Code     int             `json:"code"`
+	Message  string          `json:"message"`
+	Data     json.RawMessage `json:"data,omitempty"`
 	evidence rollout.EvidencePayload
 }
 
@@ -303,14 +338,22 @@ func (e *rpcError) Error() string { return fmt.Sprintf("MCP error %d: %s", e.Cod
 
 func (e *rpcError) UnmarshalJSON(data []byte) error {
 	var fields struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
 	e.Code, e.Message = fields.Code, fields.Message
+	e.Data = fields.Data
 	e.evidence = rollout.CaptureEvidencePayload(data)
+	if e.Code == -32042 {
+		e.Message = "URL elicitation required"
+		e.evidence.Data = nil
+		e.evidence.Captured = false
+		e.evidence.OmittedReason = "out_of_band_url_interaction"
+	}
 	return nil
 }
 
@@ -391,7 +434,7 @@ func newStdioClient(ctx context.Context, command string, args, env []string) (*s
 func (c *stdioClient) initialize(ctx context.Context) error {
 	params := map[string]any{
 		"protocolVersion": "2025-11-25",
-		"capabilities":    map[string]any{},
+		"capabilities":    mcpURLCapabilities(),
 		"clientInfo": map[string]string{
 			"name":    "covo-agent",
 			"version": "1.0",
@@ -408,7 +451,7 @@ func (c *stdioClient) initialize(ctx context.Context) error {
 	if err := json.Unmarshal(result, &initResult); err != nil {
 		return fmt.Errorf("parse initialize result: %w", err)
 	}
-
+	c.urls.negotiatedVersion(initResult.ProtocolVersion)
 	return c.sendNotification("notifications/initialized", nil)
 }
 
@@ -419,10 +462,18 @@ func (c *stdioClient) ListTools(ctx context.Context) ([]mcpToolDef, error) {
 func (c *stdioClient) ToolListRevision() uint64 { return c.toolListRevision.Load() }
 
 func (c *stdioClient) CallTool(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
-	return c.call(ctx, "tools/call", map[string]any{
+	// MCP 2025 stdio has no related-request ID. Serialize tool calls so a
+	// server request cannot be attached to an arbitrary concurrent invocation.
+	release, err := c.urls.serialize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	result, err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	})
+	return result, c.urls.required(ctx, err)
 }
 
 func (c *stdioClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -439,6 +490,10 @@ func (c *stdioClient) call(ctx context.Context, method string, params any) (json
 	ch := make(chan rpcResponse, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
+	if method == "tools/call" {
+		_, finish := c.urls.begin(ctx, id)
+		defer finish()
+	}
 
 	defer func() {
 		c.mu.Lock()
@@ -537,12 +592,30 @@ func (c *stdioClient) sendNotification(method string, params any) error {
 }
 
 func (c *stdioClient) readLoop() {
+	defer c.urls.close()
 	for c.scanner.Scan() {
 		line := c.scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 
+		var message mcpInbound
+		if err := json.Unmarshal(line, &message); err != nil {
+			slog.Warn("Invalid MCP stdio message")
+			continue
+		}
+		if message.Method != "" {
+			if !message.hasID() {
+				if message.Method == "notifications/tools/list_changed" {
+					c.toolListRevision.Add(1)
+				}
+				c.urls.observe(message.Method, message.Params)
+			} else {
+				call := c.urls.soleCall()
+				c.respondToServer(message, call)
+			}
+			continue
+		}
 		var resp rpcResponse
 		if err := json.Unmarshal(line, &resp); err != nil {
 			continue
@@ -573,6 +646,7 @@ func (c *stdioClient) Close() {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.urls.close()
 		return
 	}
 	c.closed = true
@@ -609,7 +683,7 @@ func newHTTPClient(ctx context.Context, endpoint string, headers map[string]stri
 func (c *httpClient) initialize(ctx context.Context) error {
 	params := map[string]any{
 		"protocolVersion": "2025-11-25",
-		"capabilities":    map[string]any{},
+		"capabilities":    mcpURLCapabilities(),
 		"clientInfo": map[string]string{
 			"name":    "covo-agent",
 			"version": "1.0",
@@ -633,6 +707,7 @@ func (c *httpClient) initialize(ctx context.Context) error {
 	c.mu.Lock()
 	c.protocolVersion = initResult.ProtocolVersion
 	c.mu.Unlock()
+	c.urls.negotiatedVersion(initResult.ProtocolVersion)
 	if err := c.sendHTTPNotification(ctx, "notifications/initialized", nil); err != nil {
 		return fmt.Errorf("notify initialized: %w", err)
 	}
@@ -649,10 +724,17 @@ func (c *httpClient) ListTools(ctx context.Context) ([]mcpToolDef, error) {
 func (c *httpClient) ToolListRevision() uint64 { return c.toolListRevision.Load() }
 
 func (c *httpClient) CallTool(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
-	return c.call(ctx, "tools/call", map[string]any{
+	callbacks, _ := ctx.Value(mcpURLContextKey{}).(mcpURLCallbacks)
+	if callbacks.request != nil {
+		if err := c.ensureURLNotifications(ctx); err != nil {
+			return nil, err
+		}
+	}
+	result, err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	})
+	return result, c.urls.required(ctx, err)
 }
 
 func (c *httpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -669,6 +751,12 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	sessionID := c.sessionID
 	protocolVersion := c.protocolVersion
 	c.mu.Unlock()
+	var origin *mcpURLCall
+	if method == "tools/call" {
+		call, finish := c.urls.begin(ctx, id)
+		origin = call
+		defer finish()
+	}
 
 	reqBody, err := json.Marshal(rpcRequest{
 		JSONRPC: "2.0",
@@ -706,6 +794,10 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	defer resp.Body.Close()
 
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+		if sessionID != "" && sid != sessionID {
+			c.urls.close()
+			return nil, fmt.Errorf("MCP response changed the bound session")
+		}
 		c.mu.Lock()
 		c.sessionID = sid
 		c.mu.Unlock()
@@ -713,13 +805,25 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	if resp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		var response rpcResponse
 		err := readMCPSSE(resp.Body, func(data []byte) (bool, error) {
+			var inbound mcpInbound
+			if err := json.Unmarshal(data, &inbound); err != nil {
+				return false, err
+			}
+			if inbound.Method != "" {
+				if inbound.hasID() {
+					c.respondToServer(inbound, origin)
+				} else {
+					c.observeNotification(inbound.Method)
+					c.urls.observe(inbound.Method, inbound.Params)
+				}
+				return false, nil
+			}
 			var message rpcResponse
 			if err := json.Unmarshal(data, &message); err != nil {
 				return false, err
 			}
 			if message.ID == nil {
-				c.observeNotification(message.Method)
-				return false, nil
+				return false, fmt.Errorf("MCP response has no ID")
 			}
 			if *message.ID == id {
 				response = message
@@ -764,6 +868,9 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	if err := json.Unmarshal(body, &rpcResp); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
+	if rpcResp.Method != "" || rpcResp.ID == nil || *rpcResp.ID != id {
+		return nil, fmt.Errorf("MCP HTTP response does not match the originating request")
+	}
 	if rpcResp.Error != nil {
 		return nil, rpcResp.Error
 	}
@@ -782,6 +889,7 @@ func (c *httpClient) Close() {
 		c.streamCancel()
 	}
 	c.mu.Unlock()
+	c.urls.close()
 }
 
 func (c *httpClient) notifyCancellation(id int64) {
@@ -797,6 +905,10 @@ func (c *httpClient) sendHTTPNotification(ctx context.Context, method string, pa
 	if err != nil {
 		return err
 	}
+	return c.postHTTPMessage(ctx, data)
+}
+
+func (c *httpClient) postHTTPMessage(ctx context.Context, data []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -821,7 +933,7 @@ func (c *httpClient) sendHTTPNotification(ctx context.Context, method string, pa
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("MCP notification %s: HTTP %d", method, resp.StatusCode)
+		return fmt.Errorf("MCP client message: HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -967,7 +1079,7 @@ func buildMCPTool(store *MCPStore) *agentcore.Tool {
 	}
 }
 
-func handleConnect(ctx context.Context, store *MCPStore, params struct {
+type mcpConnectParams struct {
 	Action    string            `json:"action"`
 	Name      string            `json:"name"`
 	Transport string            `json:"transport"`
@@ -980,7 +1092,9 @@ func handleConnect(ctx context.Context, store *MCPStore, params struct {
 	Server    string            `json:"server"`
 	Tool      string            `json:"tool"`
 	Arguments map[string]any    `json:"arguments"`
-}) (any, error) {
+}
+
+func handleConnect(ctx context.Context, store *MCPStore, params mcpConnectParams) (map[string]any, error) {
 	if params.Name == "" {
 		return nil, fmt.Errorf("name is required for connect")
 	}
@@ -1044,6 +1158,11 @@ func handleConnect(ctx context.Context, store *MCPStore, params struct {
 		return nil, fmt.Errorf("list tools from %q: %w", params.Name, err)
 	}
 	store.mu.Lock()
+	if store.closed {
+		store.mu.Unlock()
+		client.Close()
+		return nil, fmt.Errorf("MCP connection owner is closed")
+	}
 	previous := store.servers[params.Name]
 	store.servers[params.Name] = server
 	store.mu.Unlock()
@@ -1230,6 +1349,10 @@ func handleCall(ctx context.Context, store *MCPStore, params struct {
 
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
+	store.mu.Lock()
+	callbacks := store.urlCallbacks
+	store.mu.Unlock()
+	callCtx = context.WithValue(callCtx, mcpURLContextKey{}, callbacks)
 
 	evidence, err := rollout.BeginMCPEvidence(ctx, admission)
 	if err != nil {

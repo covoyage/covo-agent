@@ -3,6 +3,7 @@ package planning
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -53,5 +54,13 @@ func TestClarifyRequiresDefaultHeadless(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"question": "which?"})
 	if _, err := tool.Func(context.Background(), raw); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestClarifyCancellationDoesNotUseDefault(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if out, err := BuildClarifyTool(nil).Func(ctx, json.RawMessage(`{"question":"q","default_choice":"d"}`)); !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatalf("cancelled clarify became a default: %#v %v", out, err)
 	}
 }

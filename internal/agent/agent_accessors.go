@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/covoyage/covo-agent/internal/agent/approval"
 	"github.com/covoyage/covo-agent/internal/evolution"
@@ -40,6 +41,12 @@ func (ca *CovoAgent) WallTiming() (run, turn lifecycle.TimingEvent) {
 
 func (ca *CovoAgent) SetPermissionChecker(checker func(ctx context.Context, toolName string, args []byte) bool) {
 	ca.permissionChecker = checker
+	ca.plannedPermissionChecker = nil
+}
+
+// SetPlannedPermissionChecker opts into approval after read-only file planning.
+func (ca *CovoAgent) SetPlannedPermissionChecker(checker func(context.Context, string, []byte, json.RawMessage) bool) {
+	ca.plannedPermissionChecker = checker
 }
 
 // SetHumanCheckpointRequester is opt-in host wiring and is not inherited by
@@ -66,6 +73,18 @@ func (ca *CovoAgent) SetHandoffCallback(cb agenttools.HandoffCallback) {
 // did not provide one — the right behaviour for headless/cron/oneshot runs.
 func (ca *CovoAgent) SetAskUserCallback(cb agenttools.AskUserFunc) {
 	ca.agentTools.SetAskUserCallback(cb)
+}
+
+func (ca *CovoAgent) SetQuestionCallback(cb agenttools.QuestionFunc) {
+	ca.agentTools.SetQuestionCallback(cb)
+}
+
+func (ca *CovoAgent) SetMCPURLElicitationRequester(
+	request func(context.Context, string, string) (json.RawMessage, error),
+	complete func(context.Context, string) error,
+	abandon func(string),
+) {
+	ca.agentTools.SetMCPURLElicitationRequester(request, complete, abandon)
 }
 
 func (ca *CovoAgent) Config() agentcore.Config {

@@ -61,6 +61,12 @@ func BuildAppendFileTool() *agentcore.Tool {
 					return nil, fmt.Errorf("file changed before append; reread %s", params.FilePath)
 				}
 			}
+			updated := append(append([]byte(nil), original...), []byte(params.Content)...)
+			previewCtx, preview := newMutationPreview(ctx)
+			recordFileDiff(previewCtx, params.FilePath, original, before.Exists, updated, true)
+			if err := approveMutation(ctx, preview); err != nil {
+				return nil, err
+			}
 			if err := os.MkdirAll(dir, 0755); err != nil {
 				return nil, fmt.Errorf("create directory: %w", err)
 			}
@@ -83,7 +89,8 @@ func BuildAppendFileTool() *agentcore.Tool {
 				InvalidateFileVersions(ctx, []string{params.FilePath})
 				return nil, err
 			}
-			CommitFileVersion(ctx, params.FilePath, BytesVersion(append(original, []byte(params.Content)...)))
+			CommitFileVersion(ctx, params.FilePath, BytesVersion(updated))
+			recordFileDiff(ctx, params.FilePath, original, before.Exists, updated, true)
 			notifyAfterWrite(params.FilePath, "append_file", "")
 
 			return &agentcore.DualToolOutput{

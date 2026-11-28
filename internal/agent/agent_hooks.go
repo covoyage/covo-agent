@@ -522,6 +522,9 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 		if policyAsk {
 			ctx = approval.WithRequiredApproval(ctx)
 		}
+		if deferred, err := ca.deferPlannedApproval(ctx, hc, policyAsk); deferred {
+			return err
+		}
 		var endWait func(time.Time)
 		if ca.requestObserver != nil {
 			endWait = ca.requestObserver.enter(wallApproval)

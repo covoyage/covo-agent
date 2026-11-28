@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,6 +13,24 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 	frameworktools "github.com/covoyage/covonaut/tools"
 )
+
+func TestReadSummaryPreservesTypedImageResult(t *testing.T) {
+	core := agentcore.New(agentcore.Config{})
+	defer core.Close()
+	result := &imageToolResult{text: "loaded image", blocks: []agentcore.ContentBlock{{Kind: agentcore.BlockKindImage, URL: "data:image/png;base64,aGk="}}}
+	tool := &agentcore.Tool{Name: "image_read", Func: func(context.Context, json.RawMessage) (any, error) { return result, nil }}
+	capability.Declare(tool, capability.Metadata{Kind: capability.Read, ReadParam: "path"})
+	core.RegisterTools(tool)
+	ApplyReadSummaries(core)
+	got, err := tool.Func(context.Background(), json.RawMessage(`{"path":"image.png"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	carrier, ok := got.(agentcore.BlockCarrier)
+	if !ok || !reflect.DeepEqual(carrier.ToolBlocks(), result.blocks) || carrier.ToolText() != result.text {
+		t.Fatalf("summary wrapper erased typed media: %T %+v", got, got)
+	}
+}
 
 func TestReadSummaryUsesActualTruncationDetails(t *testing.T) {
 	dir := t.TempDir()

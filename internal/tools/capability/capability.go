@@ -19,10 +19,11 @@ const (
 )
 
 type Metadata struct {
-	Kind        Kind
-	WriteParams []string
-	ReadParam   string
-	Patch       bool
+	Kind            Kind
+	WriteParams     []string
+	ReadParam       string
+	Patch           bool
+	PlannedMutation bool
 }
 
 const prefix = "covo-capability:"
