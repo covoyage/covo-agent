@@ -212,3 +212,25 @@ func TestMCPStderrWriterLogsRedactedDebugAndRetainsTail(t *testing.T) {
 	}
 }
 
+func TestMCPListReportsUnmatchedAlwaysDirectTools(t *testing.T) {
+	extension, _, _ := directMCPFixture(t, []mcpToolDef{catalogTool("query")})
+	extension.setDirectMCPSelections(map[string]MCPConfig{"server": {AlwaysDirectTools: []string{"query", "qurey"}}})
+	core := agentcore.New(agentcore.Config{Tools: []*agentcore.Tool{buildMCPTool(extension.mcpStore)}})
+	defer core.Close()
+	if err := extension.BeforeTurn(context.Background(), &agentcore.AgentRunContext{Agent: core}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := handleList(extension.mcpStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"unmatched_direct_tools":["mcp__server__qurey"]`) {
+		t.Fatalf("expected unmatched_direct_tools in mcp list, got: %s", encoded)
+	}
+}
+
+

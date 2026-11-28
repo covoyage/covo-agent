@@ -48,6 +48,22 @@ const (
 
 var ErrStreamStalled = errors.New("provider stream stalled")
 
+type streamToolStallError struct {
+	toolName string
+	timeout  time.Duration
+}
+
+func (e *streamToolStallError) Error() string {
+	return fmt.Sprintf("%s: no upstream delta for %s while receiving arguments for tool %q (provider may be buffering or stalled inside tool arguments)",
+		ErrStreamStalled, e.timeout, e.toolName)
+}
+
+func (e *streamToolStallError) Unwrap() error { return ErrStreamStalled }
+
+// MaxProviderRetries caps automatic retries to 1 when a stream stalls while
+// accumulating tool-call arguments, avoiding burning repeated full idle timeouts.
+func (e *streamToolStallError) MaxProviderRetries() int64 { return 1 }
+
 // markdownStructuralLinePattern matches lines that look like structured
 // Markdown (table rows, list items, headings, block quotes) rather than
 // genuinely looping prose. This content has legitimate syntactic repetition
@@ -128,8 +144,9 @@ func (m *streamHealthMiddleware) Stream(ctx context.Context, req *agentcore.Prov
 		defer streamCancel()
 		idle := time.NewTimer(m.staleTimeout)
 		defer idle.Stop()
-		var tail []rune    // bounded trailing text for repetition scanning
-		var sinceCheck int // runes appended since last detection scan
+		var tail []rune      // bounded trailing text for repetition scanning
+		var sinceCheck int   // runes appended since last detection scan
+		var activeTool string // latest open tool call name seen on the stream
 		for {
 			if ctx.Err() != nil {
 				return
@@ -138,8 +155,14 @@ func (m *streamHealthMiddleware) Stream(ctx context.Context, req *agentcore.Prov
 			case <-streamCtx.Done():
 				return
 			case <-idle.C:
-				err := fmt.Errorf("%w: no upstream delta for %s", ErrStreamStalled, m.staleTimeout)
-				m.logger.Warn("stream stalled, cancelling", "timeout", m.staleTimeout)
+				var err error
+				if activeTool != "" {
+					err = &streamToolStallError{toolName: activeTool, timeout: m.staleTimeout}
+					m.logger.Warn("stream stalled mid tool-call arguments, cancelling", "timeout", m.staleTimeout, "tool", activeTool)
+				} else {
+					err = fmt.Errorf("%w: no upstream delta for %s", ErrStreamStalled, m.staleTimeout)
+					m.logger.Warn("stream stalled, cancelling", "timeout", m.staleTimeout)
+				}
 				streamCancel()
 				forwardStreamDelta(ctx, out, agentcore.StreamDelta{Err: err}, m.readTimeout, m.logger)
 				return
@@ -152,6 +175,14 @@ func (m *streamHealthMiddleware) Stream(ctx context.Context, req *agentcore.Prov
 					streamCancel()
 					forwardStreamDelta(ctx, out, delta, m.readTimeout, m.logger)
 					return
+				}
+				for _, tc := range delta.ToolCalls {
+					if name := strings.TrimSpace(tc.Name); name != "" {
+						activeTool = name
+					}
+				}
+				if delta.FinishReason != "" {
+					activeTool = ""
 				}
 				if delta.Content != "" {
 					tail = append(tail, []rune(delta.Content)...)

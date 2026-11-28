@@ -115,6 +115,9 @@ type CovoAgent struct {
 	threatWarnings           []string // internal, never surfaced to user
 	thinkScrubber            *StreamingThinkScrubber
 	shellHooks               *ShellHookManager
+	hookStopMu               sync.Mutex
+	hookStopReason           string
+	hookStopRequested        bool
 	snapshotMgr              *SnapshotManager
 	readTracker              *ReadTracker
 	directoryHints           *directoryContext

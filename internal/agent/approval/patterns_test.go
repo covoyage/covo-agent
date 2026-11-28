@@ -135,3 +135,42 @@ func TestSudoStdinGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestClobberRedirectsAndANSICNormalization(t *testing.T) {
+	// Clobber redirect (>|) to raw block device must be caught by hardline guard.
+	for _, cmd := range []string{
+		"echo x >| /dev/sda",
+		"cat foo 1>| /dev/nvme0n1",
+		"$'rm' -rf /",
+		"rm $'\\x2d'rf /",
+	} {
+		if ok, _ := DetectHardline(cmd); !ok {
+			t.Errorf("DetectHardline(%q) = false, want true", cmd)
+		}
+	}
+
+	// Shell redirects (>, >>, >|) writing to system config paths must be flagged dangerous.
+	for _, cmd := range []string{
+		"echo '{}' >| /etc/hosts",
+		"echo key >> ~/.ssh/authorized_keys",
+		"cat foo 1>| /etc/passwd",
+		"echo hi > $'/etc/hosts'",
+		"bash -e -c -- 'echo hi'",
+	} {
+		if ok, _, _ := DetectDangerous(cmd); !ok {
+			t.Errorf("DetectDangerous(%q) = false, want true", cmd)
+		}
+	}
+
+	// Normal workspace redirects must remain allowed.
+	for _, cmd := range []string{
+		"echo hello > output.txt",
+		"echo hello >| ./tmp/out.json",
+		"cat /etc/hosts",
+	} {
+		if ok, _, desc := DetectDangerous(cmd); ok {
+			t.Errorf("DetectDangerous(%q) = true (%s), want false", cmd, desc)
+		}
+	}
+}
+

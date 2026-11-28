@@ -3,6 +3,7 @@ package approval
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
@@ -11,12 +12,77 @@ import (
 // --- Command normalization ---
 
 // normalizeCommand strips ANSI escape sequences, removes null bytes,
-// and normalizes Unicode NFKC to defeat obfuscation attempts.
+// decodes simple bash ANSI-C $'...' escapes, and normalizes Unicode NFKC
+// to defeat obfuscation attempts.
 func normalizeCommand(command string) string {
 	command = stripAnsi(command)
 	command = strings.ReplaceAll(command, "\x00", "")
+	command = decodeANSICWords(command)
 	command = norm.NFKC.String(command)
 	return command
+}
+
+var ansiCWordRe = regexp.MustCompile(`\$'((?:\\.|[^'\\])*)'`)
+
+func decodeANSICWords(s string) string {
+	if !strings.Contains(s, "$'") {
+		return s
+	}
+	return ansiCWordRe.ReplaceAllStringFunc(s, func(match string) string {
+		inner := match[2 : len(match)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] != '\\' || i+1 >= len(inner) {
+				b.WriteByte(inner[i])
+				continue
+			}
+			i++
+			switch inner[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '\\', '\'', '"':
+				b.WriteByte(inner[i])
+			case 'x':
+				if i+2 < len(inner) {
+					if v, err := strconv.ParseUint(inner[i+1:i+3], 16, 8); err == nil {
+						b.WriteByte(byte(v))
+						i += 2
+						continue
+					}
+				}
+				b.WriteString(`\x`)
+			case 'u':
+				if i+4 < len(inner) {
+					if v, err := strconv.ParseUint(inner[i+1:i+5], 16, 32); err == nil {
+						b.WriteRune(rune(v))
+						i += 4
+						continue
+					}
+				}
+				b.WriteString(`\u`)
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				end := i + 1
+				for end < len(inner) && end < i+3 && inner[end] >= '0' && inner[end] <= '7' {
+					end++
+				}
+				if v, err := strconv.ParseUint(inner[i:end], 8, 8); err == nil {
+					b.WriteByte(byte(v))
+					i = end - 1
+					continue
+				}
+				b.WriteByte(inner[i])
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(inner[i])
+			}
+		}
+		return b.String()
+	})
 }
 
 var ansiRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\].*?(?:\x07|\x1b\\)|\x1b[PX^_].*?\x1b\\|\x1b[@-Z\\-\^_]`)
@@ -53,7 +119,7 @@ var hardlinePatterns = []dangerousPattern{
 	{mustCompile(`\brm\s+(-[^\s]*\s+)*(~|\$HOME)(/?|/\*)?(\s|$)`), "recursive delete of home directory"},
 	{mustCompile(`\bmkfs(\.[a-z0-9]+)?\b`), "format filesystem (mkfs)"},
 	{mustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*`), "dd to raw block device"},
-	{mustCompile(`>\s*/dev/(sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*\b`), "redirect to raw block device"},
+	{mustCompile(`>(?:\||>)?\s*/dev/(sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*\b`), "redirect to raw block device"},
 	{mustCompile(`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`), "fork bomb"},
 	{mustCompile(`\bkill\s+(-[^\s]+\s+)*-1\b`), "kill all processes"},
 	{mustCompile(_cmdp() + `(shutdown|reboot|halt|poweroff)\b`), "system shutdown/reboot"},
@@ -96,7 +162,7 @@ var dangerousPatterns = []dangerousPattern{
 	{mustCompile(`\bchown\s+--recursive\b`), "recursive chown (long flag)"},
 	{mustCompile(`\bmkfs\b`), "format filesystem"},
 	{mustCompile(`\bdd\s+.*if=`), "disk copy"},
-	{mustCompile(`>\s*/dev/sd`), "write to block device"},
+	{mustCompile(`>(?:\||>)?\s*/dev/sd`), "write to block device"},
 	{mustCompile(`\bDROP\s+(TABLE|DATABASE)\b`), "SQL DROP"},
 	{mustCompile(`\bDELETE\s+FROM\b`), "SQL DELETE"}, // see also checkDeleteWithoutWhere
 	{mustCompile(`\bTRUNCATE\s+(TABLE)?\s*\w`), "SQL TRUNCATE"},
@@ -107,7 +173,7 @@ var dangerousPatterns = []dangerousPattern{
 	{mustCompile(`\bkillall\s+(-[^\s]*\s+)*-s\s+(KILL|SIGKILL|9)\b`), "force kill processes (killall -s KILL)"},
 	{mustCompile(`\bkillall\s+(-[^\s]*\s+)*-r\b`), "kill processes by regex (killall -r)"},
 	{mustCompile(`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`), "fork bomb"},
-	{mustCompile(`\b(bash|sh|zsh|ksh)\s+-[^\s]*c(\s+|$)`), "shell command via -c flag"},
+	{mustCompile(`\b(bash|sh|zsh|ksh)\s+(?:-[^\s]+\s+)*-[^\s]*c(\s+|$)`), "shell command via -c flag"},
 	{mustCompile(`\b(python[23]?|perl|ruby|node)\s+-[ec]\s+`), "script execution via -e/-c flag"},
 	{mustCompile(`\b(curl|wget)\b.*\|\s*(?:[/\w]*/)?(?:ba)?sh(?:\s|$|-c)`), "pipe remote content to shell"},
 	{mustCompile(`\b(bash|sh|zsh|ksh)\s+<\s*<?\s*\(\s*(curl|wget)\b`), "execute remote script via process substitution"},
@@ -122,6 +188,7 @@ var dangerousPatterns = []dangerousPattern{
 	{mustCompile(`\b(cp|mv|install)\b`), "file copy/move into system path"}, // see also checkSystemPathWrite
 	{mustCompile(`\bsed\s+-[^\s]*i`), "in-place edit"},                      // see also checkSystemPathEdit
 	{mustCompile(`\btee\b`), "file write via tee"},                          // see also checkSystemPathWrite
+	{mustCompile(`(?:^|[^\\])>(?:\||>)?\s*["']?[^\s;&|"'` + "`" + `]*(?:/etc/|/private/etc/|/usr/local/etc/|\.ssh/|\.hermes/)`), "redirect write to system config path"},
 	{mustCompile(`\b(python[23]?|perl|ruby|node)\s+<<`), "script execution via heredoc"},
 	{mustCompile(`\bgit\s+reset\s+--hard\b`), "git reset --hard"},
 	{mustCompile(`\bgit\s+push\b.*--force\b`), "git force push"},

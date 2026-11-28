@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,6 +106,32 @@ func TestStreamHealthStallIsAnErrorAndCancelsUpstream(t *testing.T) {
 		t.Fatalf("stall looked like successful truncated output: %+v", got)
 	}
 	waitStreamSignal(t, upstreamStopped)
+}
+
+func TestStreamHealthToolArgumentStallReportsToolAndCapsRetries(t *testing.T) {
+	provider := requestProbeProvider{stream: func(ctx context.Context, _ *agentcore.ProviderRequest) (<-chan agentcore.StreamDelta, error) {
+		ch := make(chan agentcore.StreamDelta, 1)
+		ch <- agentcore.StreamDelta{
+			ToolCalls: []agentcore.ToolCallDelta{{Index: 0, ID: "call_1", Name: "write_file", Arguments: `{"path":"a.go","content":"`}},
+		}
+		return ch, nil
+	}}
+	stream, err := NewStreamHealthMiddleware(nil, 15*time.Millisecond, time.Second)(provider).Stream(context.Background(), &agentcore.ProviderRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := drainStream(t, stream)
+	if len(got) != 2 {
+		t.Fatalf("expected 1 tool delta + 1 stall error, got %+v", got)
+	}
+	stallErr := got[1].Err
+	if !errors.Is(stallErr, ErrStreamStalled) || !strings.Contains(stallErr.Error(), `"write_file"`) {
+		t.Fatalf("expected tool-specific stall error, got: %v", stallErr)
+	}
+	var retryCap interface{ MaxProviderRetries() int64 }
+	if !errors.As(stallErr, &retryCap) || retryCap.MaxProviderRetries() != 1 {
+		t.Fatalf("expected tool-argument stall retry cap of 1, got: %T (%v)", stallErr, stallErr)
+	}
 }
 
 func TestStreamHealthClosesWithoutWaitingForUncooperativeProvider(t *testing.T) {

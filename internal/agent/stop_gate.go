@@ -80,6 +80,22 @@ func (h *stopGateHook) BeforeAgentRun(ctx context.Context, arc *agentcore.AgentR
 	h.reentryCount = 0
 	h.goalReentryCount = 0
 	h.stopHookReentryCount = 0
+	if h.ca != nil {
+		h.ca.clearHookStop()
+	}
+	return nil
+}
+
+// BeforeTurn honors a turn-stop request raised by a PreToolUse/PostToolUse hook
+// returning {"continue": false}, ending the run cleanly before the next model
+// request while preserving the tool batch results in history.
+func (h *stopGateHook) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunContext) error {
+	if h.ca == nil {
+		return nil
+	}
+	if reason, ok := h.ca.takeHookStop(); ok {
+		return hookStopTurnError{reason: reason}
+	}
 	return nil
 }
 
@@ -98,9 +114,9 @@ func (h *stopGateHook) AfterTurn(ctx context.Context, arc *agentcore.AgentRunCon
 		return
 	}
 	// 2. External stop hook: user-configured scripts can block stopping
-	// (e.g. "tests not passing"). Runs before the goal judge because it's
-	// cheaper (no LLM call) and user-explicit.
-	if h.tryExternalStopHook(arc) {
+	// (e.g. "tests not passing") or explicitly end the turn with continue:false.
+	reentered, stopped := h.tryExternalStopHook(arc)
+	if reentered || stopped {
 		return
 	}
 	// 3. Goal judge gate (LLM): only when an objective is set and unmet.
@@ -173,12 +189,12 @@ func (h *stopGateHook) tryTaskGate(arc *agentcore.AgentRunContext) bool {
 //	    }
 //	  ]
 //	}
-func (h *stopGateHook) tryExternalStopHook(arc *agentcore.AgentRunContext) bool {
+func (h *stopGateHook) tryExternalStopHook(arc *agentcore.AgentRunContext) (reentered bool, stopped bool) {
 	if h.stopHookReentryCount >= h.maxStopHookReentry {
-		return false
+		return false, false
 	}
 	if h.ca.shellHooks == nil {
-		return false
+		return false, false
 	}
 
 	// Build the hook payload with conversation context.
@@ -217,8 +233,14 @@ func (h *stopGateHook) tryExternalStopHook(arc *agentcore.AgentRunContext) bool 
 	}
 
 	result := h.ca.shellHooks.Invoke("stop", payload)
-	if result == nil || !result.Blocked {
-		return false
+	if result == nil {
+		return false, false
+	}
+	if result.StopTurn && !result.Blocked {
+		return false, true
+	}
+	if !result.Blocked {
+		return false, false
 	}
 
 	h.stopHookReentryCount++
@@ -234,7 +256,7 @@ func (h *stopGateHook) tryExternalStopHook(arc *agentcore.AgentRunContext) bool 
 			reason, h.stopHookReentryCount, h.maxStopHookReentry,
 		),
 	})
-	return true
+	return true, false
 }
 
 // buildKanbanReentry composes the nudge shown to the model when it tries to

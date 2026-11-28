@@ -296,7 +296,22 @@ func matchAllEdits(content string, edits []editEntry) ([]editMatch, error) {
 			return nil, fmt.Errorf("edit[%d]: oldText and newText are identical", i)
 		}
 
-		startIdx, endIdx, found, usedFuzzy, ambiguous := fuzzyFindIndex(content, edit.OldText)
+		oldText := edit.OldText
+		newText := edit.NewText
+		startIdx, endIdx, found, usedFuzzy, ambiguous := fuzzyFindIndex(content, oldText)
+		if !found && !ambiguous {
+			if decodedOld, changed := unescapeUnicodeEscapes(oldText); changed && decodedOld != oldText {
+				if dStart, dEnd, dFound, _, dAmb := fuzzyFindIndex(content, decodedOld); dFound && !dAmb {
+					startIdx, endIdx, found, usedFuzzy, ambiguous = dStart, dEnd, true, true, false
+					oldText = decodedOld
+					if decodedNew, newChanged := unescapeUnicodeEscapes(newText); newChanged {
+						newText = decodedNew
+					}
+				} else if dAmb {
+					ambiguous = true
+				}
+			}
+		}
 		if ambiguous {
 			return nil, fmt.Errorf(
 				"edit[%d]: oldText matches multiple locations in the file. "+
@@ -314,8 +329,8 @@ func matchAllEdits(content string, edits []editEntry) ([]editMatch, error) {
 
 		matches = append(matches, editMatch{
 			EditIndex:  i,
-			OldText:    edit.OldText,
-			NewText:    edit.NewText,
+			OldText:    oldText,
+			NewText:    newText,
 			StartIdx:   startIdx,
 			EndIdx:     endIdx,
 			FuzzyMatch: usedFuzzy,

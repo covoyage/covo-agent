@@ -68,6 +68,7 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 	}
 	core := arc.Agent
 	chosen := make(map[string]directMCPBinding)
+	var unmatchedDirect []string
 	defer func() {
 		for name, old := range e.directMCPBindings {
 			if _, keep := chosen[name]; !keep {
@@ -81,8 +82,9 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 		for name := range chosen {
 			activeNames[name] = true
 		}
+		sort.Strings(unmatchedDirect)
 		if e.mcpStore != nil {
-			e.mcpStore.setDirectActive(activeNames)
+			e.mcpStore.setDirectStatus(activeNames, unmatchedDirect)
 		}
 	}()
 	if _, found := core.GetTool("mcp"); !found {
@@ -99,6 +101,7 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 		return nil
 	}
 	available := make(map[string]toolSearchDefinition, len(catalog))
+	byServer := make(map[string][]string)
 	counts := make(map[string]int, len(catalog))
 	for _, definition := range catalog {
 		counts[definition.Name]++
@@ -109,6 +112,12 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 			continue
 		}
 		available[definition.Name] = definition
+		if definition.Source != nil {
+			byServer[definition.Source.Server] = append(byServer[definition.Source.Server], definition.Name)
+		}
+	}
+	for server := range byServer {
+		sort.Strings(byServer[server])
 	}
 	var requested []string
 	for name := range e.directMCPSelections {
@@ -135,7 +144,16 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 		}
 		definition, found := available[name]
 		if !found || definition.Source == nil {
-			e.logger.Warn("MCP direct selection unavailable; retain discovery path", "tool", name)
+			unmatchedDirect = append(unmatchedDirect, name)
+			var sample []string
+			if serverName, _, ok := SplitMCPToolName(name); ok {
+				candidates := byServer[serverName]
+				if len(candidates) > 5 {
+					candidates = candidates[:5]
+				}
+				sample = candidates
+			}
+			e.logger.Warn("MCP direct selection unavailable; check tool name spelling", "tool", name, "available_sample", sample)
 			continue
 		}
 		if current, found := core.GetTool(name); found && current != e.directMCPBindings[name].tool {

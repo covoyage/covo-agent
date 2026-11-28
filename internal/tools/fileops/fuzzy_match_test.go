@@ -275,6 +275,32 @@ func TestMatchAllEdits_AmbiguousError(t *testing.T) {
 	}
 }
 
+func TestMatchAllEdits_UnicodeEscapeRecoveryAndBackslashBoundary(t *testing.T) {
+	// Model double-escaped Chinese text as \uXXXX; recovery decodes oldText and newText.
+	content := "const msg = \"你好世界\"\n"
+	edits := []editEntry{{
+		OldText: `const msg = "\u4f60\u597d\u4e16\u754c"`,
+		NewText: `const msg = "\u518d\u89c1\u4e16\u754c"`,
+	}}
+	matches, err := matchAllEdits(content, edits)
+	if err != nil {
+		t.Fatalf("expected Unicode escape recovery to match, got err: %v", err)
+	}
+	got := applyEdits(content, matches)
+	if got != "const msg = \"再见世界\"\n" {
+		t.Fatalf("applied edit = %q, want %q", got, "const msg = \"再见世界\"\n")
+	}
+
+	// Paired backslashes (\\uXXXX) are literal escapes and must NOT be decoded.
+	if decoded, changed := unescapeUnicodeEscapes(`\\u4f60`); changed || decoded != `\\u4f60` {
+		t.Fatalf("paired backslash was corrupted: decoded=%q changed=%v", decoded, changed)
+	}
+	// Surrogate pairs (\uD83D\uDE00 -> 😀) decode cleanly.
+	if decoded, changed := unescapeUnicodeEscapes(`\uD83D\uDE00`); !changed || decoded != "😀" {
+		t.Fatalf("surrogate pair decode = %q changed=%v", decoded, changed)
+	}
+}
+
 func TestMatchAllEdits_NotFound(t *testing.T) {
 	content := "foo\nbar\n"
 	edits := []editEntry{{OldText: "baz", NewText: "qux"}}

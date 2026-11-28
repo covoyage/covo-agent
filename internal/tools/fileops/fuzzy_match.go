@@ -1,11 +1,64 @@
 package fileops
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 
 	"golang.org/x/text/unicode/norm"
 )
+
+const maxUnicodeRecoveryBytes = 256 * 1024
+
+// unescapeUnicodeEscapes decodes literal \uXXXX (including UTF-16 surrogate
+// pairs) when preceded by an even number of backslashes (i.e. an unescaped
+// backslash), leaving paired backslashes like \\uXXXX untouched.
+func unescapeUnicodeEscapes(s string) (string, bool) {
+	if len(s) == 0 || len(s) > maxUnicodeRecoveryBytes || !strings.Contains(s, `\u`) {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' {
+			// Count consecutive backslashes immediately before i.
+			prevSlashes := 0
+			for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+				prevSlashes++
+			}
+			if prevSlashes%2 == 0 {
+				if v, err := strconv.ParseUint(s[i+2:i+6], 16, 16); err == nil {
+					r1 := rune(v)
+					if utf16.IsSurrogate(r1) && i+11 < len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
+						if v2, err2 := strconv.ParseUint(s[i+8:i+12], 16, 16); err2 == nil {
+							r2 := rune(v2)
+							if combined := utf16.DecodeRune(r1, r2); combined != unicode.ReplacementChar {
+								b.WriteRune(combined)
+								i += 12
+								changed = true
+								continue
+							}
+						}
+					}
+					if !utf16.IsSurrogate(r1) {
+						b.WriteRune(r1)
+						i += 6
+						changed = true
+						continue
+					}
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
 
 func normalizeForFuzzyMatch(text string) string {
 	text = sanitizeBinaryOutput(stripAnsi(text))

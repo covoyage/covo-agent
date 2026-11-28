@@ -68,14 +68,18 @@ type HookEvent struct {
 }
 
 // HookResponse is parsed from a hook command's stdout. Decisions follow the
-// Claude Code protocol: "approve" (allow), "deny"/"block" (stop the operation),
-// "ask" (needs a human — treated as fail-open here, with the reason surfaced).
+// standard shell hook protocol: "approve" (allow), "deny"/"block" (block the
+// operation), or {"continue": false, "stopReason": "..."} to end the turn
+// cleanly without blocking the current result.
 type HookResponse struct {
-	Decision string `json:"decision,omitempty"`
-	Action   string `json:"action,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	Message  string `json:"message,omitempty"`
-	Context  string `json:"context,omitempty"`
+	Decision        string `json:"decision,omitempty"`
+	Action          string `json:"action,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Context         string `json:"context,omitempty"`
+	Continue        *bool  `json:"continue,omitempty"`
+	StopReason      string `json:"stopReason,omitempty"`
+	StopReasonSnake string `json:"stop_reason,omitempty"`
 }
 
 const (
@@ -1006,10 +1010,12 @@ func (m *ShellHookManager) LoadCodexHooks(workDir, homeDir string) int {
 }
 
 type HookResult struct {
-	Blocked  bool
-	Reason   string
-	Context  string
-	Executed bool
+	Blocked    bool
+	Reason     string
+	StopTurn   bool
+	StopReason string
+	Context    string
+	Executed   bool
 }
 
 // HasEvent reports whether at least one hook is registered for the given
@@ -1067,7 +1073,7 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 		if result.Context != "" {
 			contexts = append(contexts, result.Context)
 		}
-		if result.Blocked {
+		if result.Blocked || result.StopTurn {
 			if len(contexts) > 0 {
 				result.Context = strings.Join(contexts, "\n")
 			}
@@ -1179,7 +1185,7 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 
 	result := &HookResult{Executed: true}
 
-	// Claude Code protocol: "deny" and "block" both stop the operation.
+	// Blocking decisions take precedence over continue: false.
 	if resp.Decision == "block" || resp.Decision == "deny" ||
 		resp.Action == "block" || resp.Action == "deny" {
 		result.Blocked = true
@@ -1191,6 +1197,22 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 			reason = defaultBlockMessage
 		}
 		result.Reason = reason
+	} else if resp.Continue != nil && !*resp.Continue {
+		result.StopTurn = true
+		reason := resp.StopReason
+		if reason == "" {
+			reason = resp.StopReasonSnake
+		}
+		if reason == "" {
+			reason = resp.Reason
+		}
+		if reason == "" {
+			reason = resp.Message
+		}
+		if reason == "" {
+			reason = "Stopped by shell hook."
+		}
+		result.StopReason = reason
 	}
 
 	if resp.Context != "" {

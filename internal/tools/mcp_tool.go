@@ -27,23 +27,25 @@ import (
 )
 
 type MCPStore struct {
-	mu           sync.Mutex
-	servers      map[string]*mcpServer
-	urlCallbacks mcpURLCallbacks
-	directActive map[string]bool
-	closed       bool
+	mu              sync.Mutex
+	servers         map[string]*mcpServer
+	urlCallbacks    mcpURLCallbacks
+	directActive    map[string]bool
+	directUnmatched []string
+	closed          bool
 }
 
-func (s *MCPStore) setDirectActive(names map[string]bool) {
+func (s *MCPStore) setDirectStatus(active map[string]bool, unmatched []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	copied := make(map[string]bool, len(names))
-	for name, active := range names {
-		if active {
+	copied := make(map[string]bool, len(active))
+	for name, ok := range active {
+		if ok {
 			copied[name] = true
 		}
 	}
 	s.directActive = copied
+	s.directUnmatched = append([]string(nil), unmatched...)
 }
 
 type mcpDiscoveryGuardKey struct{}
@@ -1739,11 +1741,15 @@ func handleList(store *MCPStore) (any, error) {
 		})
 	}
 
-	return map[string]any{
+	resp := map[string]any{
 		"status":       "ok",
 		"server_count": len(servers),
 		"servers":      servers,
-	}, nil
+	}
+	if len(store.directUnmatched) > 0 {
+		resp["unmatched_direct_tools"] = append([]string(nil), store.directUnmatched...)
+	}
+	return resp, nil
 }
 
 func handleCall(ctx context.Context, store *MCPStore, params struct {

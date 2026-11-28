@@ -888,9 +888,42 @@ func (ca *CovoAgent) claudeHooksCheckUserPrompt(input string) error {
 	return nil
 }
 
-// claudeHooksPreToolUse runs Claude Code "PreToolUse" hooks registered via
-// .claude/hooks.json before a tool executes. A "deny"/"block" decision blocks
-// the tool call with the hook's reason surfaced to the model.
+func (ca *CovoAgent) requestHookStop(reason string) {
+	ca.hookStopMu.Lock()
+	defer ca.hookStopMu.Unlock()
+	if !ca.hookStopRequested {
+		ca.hookStopRequested = true
+		ca.hookStopReason = reason
+	}
+}
+
+func (ca *CovoAgent) takeHookStop() (string, bool) {
+	ca.hookStopMu.Lock()
+	defer ca.hookStopMu.Unlock()
+	if !ca.hookStopRequested {
+		return "", false
+	}
+	reason := ca.hookStopReason
+	ca.hookStopRequested = false
+	ca.hookStopReason = ""
+	return reason, true
+}
+
+func (ca *CovoAgent) clearHookStop() {
+	ca.hookStopMu.Lock()
+	ca.hookStopRequested = false
+	ca.hookStopReason = ""
+	ca.hookStopMu.Unlock()
+}
+
+type hookStopTurnError struct{ reason string }
+
+func (e hookStopTurnError) Error() string          { return e.reason }
+func (e hookStopTurnError) HookStopReason() string { return e.reason }
+
+// claudeHooksPreToolUse runs PreToolUse shell hooks before a tool executes.
+// A "deny"/"block" decision blocks the tool call; continue: false skips the
+// call and requests ending the turn after the current batch.
 func (ca *CovoAgent) claudeHooksPreToolUse() func(
 	ctx context.Context, tc agentcore.ToolCall,
 ) *agentcore.ToolCallOverride {
@@ -913,13 +946,21 @@ func (ca *CovoAgent) claudeHooksPreToolUse() func(
 				IsError: true,
 			}
 		}
+		if res != nil && res.StopTurn {
+			ca.requestHookStop(res.StopReason)
+			return &agentcore.ToolCallOverride{
+				Block:   true,
+				Result:  fmt.Sprintf("tool call skipped: turn stopped by PreToolUse hook: %s", res.StopReason),
+				IsError: false,
+			}
+		}
 		return nil
 	}
 }
 
-// claudeHooksPostToolUse runs Claude Code "PostToolUse" hooks after a tool
-// returns. When a synchronous PostToolUse hook blocks (explicitly or via
-// on_failure: "block"), the tool result is withheld from the model.
+// claudeHooksPostToolUse runs PostToolUse shell hooks after a tool returns.
+// Blocking hooks withhold the tool result; continue: false preserves the tool's
+// real result and ends the turn after the current batch.
 func (ca *CovoAgent) claudeHooksPostToolUse() func(
 	ctx context.Context, tc agentcore.ToolCall, result *agentcore.ToolResult,
 ) *agentcore.ToolResult {
@@ -939,7 +980,8 @@ func (ca *CovoAgent) claudeHooksPostToolUse() func(
 		ev.ToolName = tc.Name
 		ev.ToolInput = input
 		ev.ToolResponse = output
-		if res := ca.shellHooks.Invoke("PostToolUse", ev); res != nil && res.Blocked {
+		res := ca.shellHooks.Invoke("PostToolUse", ev)
+		if res != nil && res.Blocked {
 			msg := fmt.Sprintf("tool result withheld by PostToolUse hook: %s", res.Reason)
 			withheld := &agentcore.ToolResult{
 				ToolCallID: tc.ID,
@@ -951,6 +993,9 @@ func (ca *CovoAgent) claudeHooksPostToolUse() func(
 				withheld.Duration = result.Duration
 			}
 			return withheld
+		}
+		if res != nil && res.StopTurn {
+			ca.requestHookStop(res.StopReason)
 		}
 		return result
 	}
