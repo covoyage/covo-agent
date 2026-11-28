@@ -80,8 +80,12 @@ func (qp *QueuePane) Render(width int64) []string {
 	var lines []string
 
 	// Header
+	sepWidth := int(width) - 2
+	if sepWidth < 1 {
+		sepWidth = 1
+	}
 	lines = append(lines, pal.Accent.Render(fmt.Sprintf("┃ Prompt Queue (%d)", len(entries))))
-	lines = append(lines, pal.Dim.Render(strings.Repeat("─", int(width)-2)))
+	lines = append(lines, pal.Dim.Render(strings.Repeat("─", sepWidth)))
 
 	for i, entry := range entries {
 		if i >= qp.maxVisible {
@@ -98,14 +102,14 @@ func (qp *QueuePane) Render(width int64) []string {
 			style = pal.Accent
 		}
 
-		// 预览文本（rune 安全截断到 width-6）
+		// 预览文本（按显示列宽安全截断，兼容宽 CJK 字符）
 		preview := strings.ReplaceAll(entry.Text, "\n", " ")
-		maxRunes := int(width) - 6
-		if maxRunes < 10 {
-			maxRunes = 10
+		maxCols := width - 6
+		if maxCols < 10 {
+			maxCols = 10
 		}
-		if runeLen := len([]rune(preview)); runeLen > maxRunes {
-			preview = string([]rune(preview)[:maxRunes-3]) + "..."
+		if core.VisibleWidth(preview) > maxCols {
+			preview = core.TruncateToWidth(preview, maxCols, "…")
 		}
 
 		// 时间标记
@@ -126,7 +130,11 @@ func (qp *QueuePane) Render(width int64) []string {
 
 	// Footer
 	lines = append(lines, "")
-	lines = append(lines, pal.Dim.Render("  ↑/↓ navigate · Enter send · Del remove · Esc close"))
+	footer := "  ↑/↓ navigate · Enter send · Del remove · Esc close"
+	if width > 0 && core.VisibleWidth(footer) > width {
+		footer = core.TruncateToWidth(footer, width, "…")
+	}
+	lines = append(lines, pal.Dim.Render(footer))
 
 	return lines
 }

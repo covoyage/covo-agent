@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,12 +26,15 @@ const pasteChipPrefix = "[Pasted ~"
 
 var pasteChipRe = regexp.MustCompile(`\[Pasted ~[^\]]+\]`)
 
+const maxStoredPastes = 64
+
 // PasteStore holds pasted blobs keyed by the chip token shown in the editor.
 type PasteStore struct {
 	mu     sync.Mutex
 	next   atomic.Int64
 	pastes map[int]string
 	chips  map[string]int
+	order  []string
 }
 
 // NewPasteStore creates an empty paste store.
@@ -58,30 +60,50 @@ func (s *PasteStore) Store(text string) string {
 	}
 	s.pastes[id] = text
 	s.chips[chip] = id
+	s.order = append(s.order, chip)
+	for len(s.order) > maxStoredPastes {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		if oldID, ok := s.chips[oldest]; ok {
+			delete(s.pastes, oldID)
+			delete(s.chips, oldest)
+		}
+	}
 	return chip
 }
 
-// Expand replaces paste chips with the stored blobs.
+// Expand replaces paste chips with the stored blobs in a single pass so
+// expanded blobs are never re-scanned for nested chip tokens.
 func (s *PasteStore) Expand(input string) string {
-	if s == nil || !strings.Contains(input, pasteChipPrefix) {
+	return s.expand(input, false)
+}
+
+// ExpandAndPrune expands paste chips in a single pass and drops all stored
+// paste blobs consumed (or abandoned) on submit to bound memory and prevent
+// stale chip literals in later turns from expanding unexpectedly.
+func (s *PasteStore) ExpandAndPrune(input string) string {
+	return s.expand(input, true)
+}
+
+func (s *PasteStore) expand(input string, prune bool) string {
+	if s == nil {
 		return input
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	type item struct {
-		chip string
-		blob string
-	}
-	items := make([]item, 0, len(s.chips))
-	for chip, id := range s.chips {
-		items = append(items, item{chip: chip, blob: s.pastes[id]})
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return len(items[i].chip) > len(items[j].chip)
-	})
 	out := input
-	for _, it := range items {
-		out = strings.ReplaceAll(out, it.chip, it.blob)
+	if strings.Contains(input, pasteChipPrefix) && len(s.chips) > 0 {
+		out = pasteChipRe.ReplaceAllStringFunc(input, func(tok string) string {
+			if id, ok := s.chips[tok]; ok {
+				return s.pastes[id]
+			}
+			return tok
+		})
+	}
+	if prune {
+		clear(s.pastes)
+		clear(s.chips)
+		s.order = nil
 	}
 	return out
 }

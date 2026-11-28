@@ -50,7 +50,7 @@ func NewSessionTree() *SessionTree {
 		"tree.up":       {DefaultKeys: []terminal.KeyID{"up", "ctrl+p"}},
 		"tree.down":     {DefaultKeys: []terminal.KeyID{"down", "ctrl+n"}},
 		"tree.confirm":  {DefaultKeys: []terminal.KeyID{"enter"}},
-		"tree.cancel":   {DefaultKeys: []terminal.KeyID{"esc"}},
+		"tree.cancel":   {DefaultKeys: []terminal.KeyID{"escape"}},
 		"tree.collapse": {DefaultKeys: []terminal.KeyID{"h", "left"}},
 		"tree.expand":   {DefaultKeys: []terminal.KeyID{"l", "right"}},
 		"tree.filter":   {DefaultKeys: []terminal.KeyID{"/"}},
@@ -137,9 +137,19 @@ func (t *SessionTree) processKeys(data string) {
 	}
 }
 
+func trimLastPanelRune(s string) string {
+	r := []rune(s)
+	if len(r) == 0 {
+		return s
+	}
+	return string(r[:len(r)-1])
+}
+
 func (t *SessionTree) handleFilterInput(data string) {
 	if terminal.MatchesKey(data, "enter") {
+		t.mu.Lock()
 		t.filterMode = false
+		t.mu.Unlock()
 		t.confirm()
 		return
 	}
@@ -154,15 +164,21 @@ func (t *SessionTree) handleFilterInput(data string) {
 	if terminal.MatchesKey(data, "backspace") {
 		t.mu.Lock()
 		if len(t.filter) > 0 {
-			t.filter = t.filter[:len(t.filter)-1]
+			t.filter = trimLastPanelRune(t.filter)
 			t.applyFilter()
 		}
 		t.mu.Unlock()
 		return
 	}
-	if len(data) == 1 && data[0] >= 32 && data[0] < 127 {
+	var added strings.Builder
+	for _, k := range terminal.ParseKeys(data) {
+		if !k.IsRelease() && k.IsPrintable() && k.Rune != 0 {
+			added.WriteRune(k.Rune)
+		}
+	}
+	if added.Len() > 0 {
 		t.mu.Lock()
-		t.filter += data
+		t.filter += added.String()
 		t.applyFilter()
 		t.mu.Unlock()
 	}
@@ -177,6 +193,10 @@ func (t *SessionTree) startFilter() {
 func (t *SessionTree) moveSelected(delta int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if len(t.flat) == 0 {
+		t.selected = 0
+		return
+	}
 	t.selected += delta
 	if t.selected < 0 {
 		t.selected = 0

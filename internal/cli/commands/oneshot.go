@@ -91,6 +91,9 @@ func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, json
 		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
 		ResponseFormat:           responseFormat,
 		ExtraWorkspaceRoots:      extraRoots,
+		ComputerUse:              shared.ComputerUseFromConfig(cfg),
+		ComputerUsePolicy:        shared.ComputerUsePolicyFromConfig(cfg),
+		BrowserPolicy:            shared.BrowserPolicyFromConfig(cfg),
 		Surface:                  agent.SurfaceExec,
 	})
 	if err != nil {

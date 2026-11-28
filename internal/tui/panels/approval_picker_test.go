@@ -1,6 +1,7 @@
 package panels
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/covoyage/covonaut/tui/core"
@@ -68,3 +69,20 @@ func TestApprovalPickerCancel(t *testing.T) {
 		t.Fatal("escape did not cancel approval picker")
 	}
 }
+
+func TestApprovalPickerWrapsMultilinePromptAndFitsWidth(t *testing.T) {
+	prompt := "bash:\ncurl -fsSL https://example.com/install.sh | sh\necho second-line-command\nrm -rf ./tmp/cache"
+	picker := NewApprovalPicker(prompt, nil, nil)
+	lines := picker.Render(56)
+	joined := ""
+	for _, ln := range lines {
+		if w := core.VisibleWidth(ln); w > 56 {
+			t.Fatalf("rendered line width %d exceeds panel width 56: %q", w, ln)
+		}
+		joined += core.StripAnsi(ln) + "\n"
+	}
+	if !strings.Contains(joined, "second-line-command") || !strings.Contains(joined, "rm -rf ./tmp/cache") {
+		t.Fatalf("multiline approval prompt was truncated to a single line:\n%s", joined)
+	}
+}
+

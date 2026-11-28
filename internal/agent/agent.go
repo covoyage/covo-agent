@@ -205,6 +205,8 @@ type CovoAgentConfig struct {
 	ExecutionMode       string
 	Concurrency         int64
 	ComputerUse         *bool
+	ComputerUsePolicy   *agenttools.ComputerUsePolicy
+	BrowserPolicy       *agenttools.BrowserPolicyConfig
 	ContextEngine       string
 	MCPServers          map[string]agenttools.MCPConfig
 	ApprovalCfg         *approval.Config
@@ -748,6 +750,8 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				ExecutionMode:       execMode,
 				Concurrency:         concurrency,
 				ComputerUse:         computerUse,
+				ComputerUsePolicy:   cfg.ComputerUsePolicy,
+				BrowserPolicy:       cfg.BrowserPolicy,
 				CredentialPool:      childCredPool,
 				ToolsetOverride:     toolsetNames,
 				WorkspaceOnly:       cfg.WorkspaceOnly,
@@ -907,6 +911,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		WorkDir:           cfg.WorkingDir,
 		ProviderName:      cfg.ProviderName,
 		WebFetchTransport: cyberTransport,
+		ComputerUsePolicy: cfg.ComputerUsePolicy,
 	})
 
 	// Wire the standing orders store into the extension (same instance used
@@ -1472,7 +1477,10 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 			return "", fmt.Errorf("vision model is not configured")
 		}
 		return ca.auxClient.DescribeImage(ctx, prompt, mediaType, dataURL)
-	}, agenttools.BrowserOptions{ProfileDir: os.Getenv("BROWSER_PROFILE_DIR")})
+	}, agenttools.BrowserOptions{
+		ProfileDir: os.Getenv("BROWSER_PROFILE_DIR"),
+		Policy:     cfg.BrowserPolicy,
+	})
 
 	covoSkillsDir := filepath.Join(cfg.HomeDir, "skills")
 	pluginRoots := plugin.DiscoverHome(cfg.HomeDir).SkillRoots()

@@ -161,6 +161,8 @@ type Config struct {
 	MCPServers           map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 	Execution            *ExecutionConfig           `yaml:"execution,omitempty"`
 	ComputerUse          *bool                      `yaml:"computer_use,omitempty"`
+	ComputerUsePolicy    *ComputerUsePolicyConfig   `yaml:"computer_use_policy,omitempty"`
+	BrowserPolicy        *BrowserPolicyConfig       `yaml:"browser_policy,omitempty"`
 	Context              *ContextConfig             `yaml:"context,omitempty"`
 	Approvals            *ApprovalsConfig           `yaml:"approvals,omitempty"`
 	FileTools            *FileToolsConfig           `yaml:"file_tools,omitempty"`
@@ -174,6 +176,26 @@ type LoggingConfig struct {
 	// RetainDays is how many calendar days of logs to keep, including today.
 	// Default 7. Override with COVO_LOG_RETAIN_DAYS.
 	RetainDays int `yaml:"retain_days,omitempty"`
+}
+
+// ComputerUsePolicyConfig controls per-application allow/deny rules for desktop automation.
+type ComputerUsePolicyConfig struct {
+	DefaultAppAccess string   `yaml:"default_app_access,omitempty"`
+	AllowedApps      []string `yaml:"allowed_apps,omitempty"`
+	DeniedApps       []string `yaml:"denied_apps,omitempty"`
+}
+
+// BrowserOriginPolicyConfig controls allowed browser actions for an origin or host pattern.
+type BrowserOriginPolicyConfig struct {
+	Access    string `yaml:"access,omitempty"`
+	Downloads string `yaml:"downloads,omitempty"`
+	Uploads   string `yaml:"uploads,omitempty"`
+}
+
+// BrowserPolicyConfig controls default and per-origin browser security rules.
+type BrowserPolicyConfig struct {
+	DefaultOriginPolicy *BrowserOriginPolicyConfig           `yaml:"default_origin_policy,omitempty"`
+	Origins             map[string]BrowserOriginPolicyConfig `yaml:"origins,omitempty"`
 }
 
 type SkillsConfig struct {
@@ -418,6 +440,12 @@ func MergeConfig(global, project *Config) *Config {
 	}
 	if project.ComputerUse != nil {
 		out.ComputerUse = project.ComputerUse
+	}
+	if project.ComputerUsePolicy != nil {
+		out.ComputerUsePolicy = project.ComputerUsePolicy
+	}
+	if project.BrowserPolicy != nil {
+		out.BrowserPolicy = project.BrowserPolicy
 	}
 	if project.Context != nil {
 		out.Context = project.Context

@@ -555,6 +555,7 @@ type SubagentRunOptions struct {
 	Orchestrator bool          // Whether the child can further delegate.
 	Depth        int           // Current spawn depth.
 	MaxTurns     int           // Passed through to SpawnRunner.
+	OnStart      func(id string) // Optional callback invoked with the allocated registry ID.
 }
 
 // Run executes a single subagent task through the wrapped SpawnRunner.
@@ -565,6 +566,9 @@ func (sr *SubagentRunner) Run(ctx context.Context, spawn SpawnRunner, task strin
 		ctx, subID = sr.registry.StartWithCancel(ctx, opts.Goal, opts.Depth)
 		if SubagentViewRefFromContext(ctx) == "" {
 			ctx = WithSubagentViewRef(ctx, subID)
+		}
+		if opts.OnStart != nil {
+			opts.OnStart(subID)
 		}
 		role := SubagentRoleFromContext(ctx)
 		observeAgent(AgentObservation{ID: subID, Role: role, Task: opts.Goal, Skills: RoleSkillNamesForTask(role, opts.Goal), Status: "running"})

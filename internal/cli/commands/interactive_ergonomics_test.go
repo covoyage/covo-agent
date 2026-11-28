@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/covoyage/covonaut/agentcore"
 	"github.com/covoyage/covonaut/tui/chat"
+
+	"github.com/covoyage/covo-agent/internal/agent"
+	toolssubagent "github.com/covoyage/covo-agent/internal/tools/subagent"
 )
 
 func TestPendingPastedImageCleanupRemovesUnusedTempOnly(t *testing.T) {
@@ -133,4 +137,104 @@ func TestUndoUnansweredInterruptRestoresStateAndEditor(t *testing.T) {
 		t.Fatalf("editor draft was clobbered: got %q", got)
 	}
 }
+
+func TestComposerReplyRoutesFreeTextAskWithoutRawStdin(t *testing.T) {
+	app := chat.NewChatApp(chat.ChatAppConfig{})
+	s := &interactiveSession{app: app}
+
+	done := make(chan string, 1)
+	go func() {
+		ans, err := s.awaitComposerReply(context.Background())
+		if err != nil {
+			done <- "ERR:" + err.Error()
+			return
+		}
+		done <- ans
+	}()
+
+	// Wait until reply channel is registered, then submit through dispatchInput.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.textReplyMu.Lock()
+		ready := s.textReplyCh != nil
+		s.textReplyMu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.dispatchInput(context.Background(), "/looks-like-slash-answer")
+	select {
+	case got := <-done:
+		if got != "/looks-like-slash-answer" {
+			t.Fatalf("composer reply = %q, want %q", got, "/looks-like-slash-answer")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for composer reply")
+	}
+
+	// Cancellation unblocks awaitComposerReply cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.awaitComposerReply(ctx); err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestCloseActiveSubagentViewRunsPriorCloserOnce(t *testing.T) {
+	s := &interactiveSession{}
+	var closed atomic.Int32
+	s.setSubagentViewOpen("sub-1", func() { closed.Add(1) })
+	s.closeActiveSubagentView()
+	s.closeActiveSubagentView()
+	if closed.Load() != 1 {
+		t.Fatalf("expected prior subagent closer called once, got %d", closed.Load())
+	}
+}
+
+func TestParseEditorCommandWithFlagsAndQuotes(t *testing.T) {
+	got := parseEditorCommand(`"/Applications/Visual Studio Code.app/code" --wait -r`)
+	if len(got) != 3 || got[0] != "/Applications/Visual Studio Code.app/code" || got[1] != "--wait" || got[2] != "-r" {
+		t.Fatalf("parseEditorCommand = %#v", got)
+	}
+}
+
+func TestSyncSessionsSpawnResultOpensSubagentViewOnClick(t *testing.T) {
+	reg := toolssubagent.NewSubagentRegistry()
+	runner := toolssubagent.NewSubagentRunner(toolssubagent.SubagentRunnerConfig{})
+	runner.SetRegistry(reg)
+	views := agent.NewSubagentViewRegistry()
+
+	spawn := func(ctx context.Context, task string, _ []string, _ int) (string, error) {
+		id := toolssubagent.SubagentViewRefFromContext(ctx)
+		views.RegisterWithID(id, task, 1, func() []agentcore.Message {
+			return []agentcore.Message{{Role: agentcore.RoleAssistant, Content: "child done"}}
+		})
+		views.MarkFinished(id, "completed")
+		return "child done", nil
+	}
+
+	tool := toolssubagent.BuildSessionsSpawnTool(spawn, runner, nil, nil, reg, nil)
+	out, err := tool.Func(context.Background(), json.RawMessage(`{"task":"check sync click","background":false}`))
+	if err != nil {
+		t.Fatalf("sync sessions_spawn failed: %v", err)
+	}
+	detailBytes, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action, id := resolveSubagentClickTarget(string(detailBytes), views)
+	if action != "open" || id != "sub-1" {
+		t.Fatalf("sync click target = (%q, %q), want (open, sub-1); detail=%s", action, id, detailBytes)
+	}
+
+	// Multiple subagent_ids from sessions_spawn_batch open the dashboard chooser.
+	views.RegisterWithID("sub-2", "second task", 1, nil)
+	views.MarkFinished("sub-2", "completed")
+	batchDetail := `{"results":[{"id":"a","subagent_id":"sub-1"},{"id":"b","subagent_id":"sub-2"}]}`
+	if batchAction, _ := resolveSubagentClickTarget(batchDetail, views); batchAction != "dashboard" {
+		t.Fatalf("batch click target = %q, want dashboard", batchAction)
+	}
+}
+
 

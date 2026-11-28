@@ -209,8 +209,11 @@ func (e *BrowserToolsExtension) manageDownloads(ctx context.Context, action, id,
 			return nil, err
 		}
 		state := &browserDownloads{dir: dir, items: make(map[string]*browserDownload), jobs: make(map[string]context.CancelFunc), notify: make(chan struct{}, 1), cancel: make(chan string, 64), stop: e.driverCancel, validate: func(raw string) bool {
-			_, err := normalizeBrowserDownloadURL(raw, e.cfg.Browser.AllowPrivate)
-			return err == nil
+			parsed, err := normalizeBrowserDownloadURL(raw, e.cfg.Browser.AllowPrivate)
+			if err != nil {
+				return false
+			}
+			return e.policy.CheckDownloads(parsed) == nil
 		}}
 		state.authorize = e.authorizeDownloadFrame
 		if e.cfg.Browser.CDPURL != "" {
@@ -323,6 +326,9 @@ func (e *BrowserToolsExtension) manageDownloads(ctx context.Context, action, id,
 func (e *BrowserToolsExtension) startExplicitDownload(ctx context.Context, state *browserDownloads, raw string) (any, error) {
 	parsed, err := normalizeBrowserDownloadURL(raw, e.cfg.Browser.AllowPrivate)
 	if err != nil {
+		return nil, err
+	}
+	if err := e.policy.CheckDownloads(parsed); err != nil {
 		return nil, err
 	}
 	if e.page == nil {

@@ -165,8 +165,9 @@ type PermissionGate struct {
 	pendingPatternKey  string
 	pendingDescription string
 
-	// showApprovalOverlay shows the TUI approval picker.
-	showApprovalOverlay func(prompt string, onChoose func(ApprovalChoice), onCancel func())
+	// showApprovalOverlay shows the TUI approval picker and returns an
+	// idempotent dismiss callback for cancellation/cleanup.
+	showApprovalOverlay func(prompt string, onChoose func(ApprovalChoice), onCancel func()) func()
 
 	// ApprovalSystem provides pattern detection and allowlist management.
 	// If set, dangerous bash commands are first checked against patterns.
@@ -275,14 +276,20 @@ func (pg *PermissionGate) Checker() func(ctx context.Context, toolName string, a
 		}
 
 		// Show TUI approval picker
+		var dismiss func()
 		if showOverlay != nil {
-			showOverlay(summary, respond, func() { respond(ChoiceDeny) })
+			dismiss = showOverlay(summary, respond, func() { respond(ChoiceDeny) })
 		} else {
 			if pg.app == nil {
 				return false
 			}
 			pg.app.PrintSystem(i18n.T("approval.text_prompt", "description", summary))
 		}
+		defer func() {
+			if dismiss != nil {
+				dismiss()
+			}
+		}()
 
 		select {
 		case choice := <-ch:

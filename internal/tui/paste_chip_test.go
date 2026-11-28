@@ -82,6 +82,32 @@ func TestPasteStoreDisambiguatesDuplicateChips(t *testing.T) {
 	}
 }
 
+func TestPasteStoreSinglePassNoNestedExpansionAndPrune(t *testing.T) {
+	store := NewPasteStore()
+	secretChip := store.Store("TOP_SECRET\nLINE2")
+	// Blob 2 literally contains the token string of chip 1 (e.g. from a log).
+	logChip := store.Store("log line with literal " + secretChip + "\nline2\nline3")
+
+	expanded := store.Expand("inspect " + logChip)
+	if strings.Contains(expanded, "TOP_SECRET") {
+		t.Fatalf("nested chip literal inside blob was re-expanded: %q", expanded)
+	}
+	if !strings.Contains(expanded, "literal "+secretChip) {
+		t.Fatalf("original literal chip text was altered: %q", expanded)
+	}
+
+	// ExpandAndPrune consumes chips so a later turn mentioning the literal chip
+	// text does not resurrect old paste contents.
+	out := store.ExpandAndPrune("send " + secretChip)
+	if out != "send TOP_SECRET\nLINE2" {
+		t.Fatalf("ExpandAndPrune = %q", out)
+	}
+	later := store.Expand("talking about " + secretChip)
+	if later != "talking about "+secretChip {
+		t.Fatalf("pruned chip still expanded in later turn: %q", later)
+	}
+}
+
 func TestStylePasteChips(t *testing.T) {
 	in := "prefix [Pasted ~6 lines] suffix"
 	got := StylePasteChips(in)

@@ -5,10 +5,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,12 +23,183 @@ import (
 
 const computerUseFrameTTL = 30 * time.Second
 
+// ComputerUsePolicy controls per-application allow/deny rules for desktop
+// automation. Explicit DeniedApps always take precedence. When AllowedApps is
+// non-empty or DefaultAppAccess is "deny", only matching apps are permitted.
+type ComputerUsePolicy struct {
+	DefaultAppAccess string   `yaml:"default_app_access,omitempty" json:"default_app_access,omitempty"` // ""|"allow"|"deny"
+	AllowedApps      []string `yaml:"allowed_apps,omitempty" json:"allowed_apps,omitempty"`
+	DeniedApps       []string `yaml:"denied_apps,omitempty" json:"denied_apps,omitempty"`
+}
+
+func (p *ComputerUsePolicy) CheckApp(app string) error {
+	if p == nil {
+		return nil
+	}
+	target := strings.ToLower(strings.TrimSpace(app))
+	if target == "" {
+		return nil
+	}
+	for _, denied := range p.DeniedApps {
+		if appRuleMatches(target, denied) {
+			return fmt.Errorf("computer_use: access to app %q is denied by policy", app)
+		}
+	}
+	if len(p.AllowedApps) > 0 {
+		for _, allowed := range p.AllowedApps {
+			if appRuleMatches(target, allowed) {
+				return nil
+			}
+		}
+		return fmt.Errorf("computer_use: app %q is not in allowed_apps policy", app)
+	}
+	if strings.EqualFold(strings.TrimSpace(p.DefaultAppAccess), "deny") {
+		return fmt.Errorf("computer_use: access to app %q is denied by default_app_access policy", app)
+	}
+	return nil
+}
+
+func appRuleMatches(target, rule string) bool {
+	r := strings.ToLower(strings.TrimSpace(rule))
+	if r == "" {
+		return false
+	}
+	if r == "*" {
+		return true
+	}
+	return target == r || strings.Contains(target, r)
+}
+
+var computerBlockedKeyCombos = map[string]string{
+	"cmd+shift+backspace":    "Empty Trash — blocked for safety",
+	"alt+cmd+backspace":      "Force Delete — blocked for safety",
+	"cmd+ctrl+q":             "Lock Screen — blocked for safety",
+	"cmd+shift+q":            "Log Out — blocked for safety",
+	"alt+cmd+shift+q":        "Force Log Out — blocked for safety",
+	"super+r":                "Run dialog — blocked for safety",
+	"ctrl+shift+escape":      "Task Manager — blocked for safety",
+	"alt+ctrl+delete":        "System security/reboot screen — blocked for safety",
+	"alt+f4":                 "Close window — blocked for safety",
+	"super+x":                "Power menu — blocked for safety",
+	"alt+ctrl+f2":            "TTY switch — blocked for safety",
+	"alt+f2":                 "Run dialog — blocked for safety",
+	"alt+ctrl+t":             "Terminal launch — blocked for safety",
+}
+
+var computerBlockedTextPatterns = []struct {
+	re     *regexp.Regexp
+	reason string
+}{
+	{regexp.MustCompile(`(?i)curl\s+.*?\|\s*(?:ba|z|k)?sh\b`), "piped curl-to-shell execution"},
+	{regexp.MustCompile(`(?i)wget\s+.*?\|\s*(?:ba|z|k)?sh\b`), "piped wget-to-shell execution"},
+	{regexp.MustCompile(`(?i)sudo\s+rm\s+-[rfv]+\s+`), "destructive sudo rm"},
+	{regexp.MustCompile(`(?i)\brm\s+-[rfv]+\s+/`), "root filesystem deletion"},
+	{regexp.MustCompile(`:\(\s*\{[^}]*:[^}]*\}\s*;?\s*:`), "fork bomb"},
+}
+
+func normalizeKeyCombo(raw string) (mods []string, key string) {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(raw)), "+")
+	seen := make(map[string]bool)
+	for i, part := range parts {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if i < len(parts)-1 {
+			switch p {
+			case "command", "cmd", "meta":
+				p = "cmd"
+			case "control", "ctrl":
+				p = "ctrl"
+			case "option", "opt", "alt":
+				p = "alt"
+			case "shift":
+				p = "shift"
+			case "win", "windows", "super":
+				p = "super"
+			}
+			if !seen[p] {
+				seen[p] = true
+				mods = append(mods, p)
+			}
+			continue
+		}
+		switch p {
+		case "esc":
+			p = "escape"
+		case "del":
+			p = "delete"
+		case "bs":
+			p = "backspace"
+		}
+		key = p
+	}
+	sort.Strings(mods)
+	return mods, key
+}
+
+func checkComputerBlockedKeyCombo(raw string) error {
+	mods, key := normalizeKeyCombo(raw)
+	if key == "" {
+		return nil
+	}
+	canonical := key
+	if len(mods) > 0 {
+		canonical = strings.Join(mods, "+") + "+" + key
+	}
+	if reason, blocked := computerBlockedKeyCombos[canonical]; blocked {
+		return fmt.Errorf("computer_use: blocked key combo %q (%s)", raw, reason)
+	}
+	return nil
+}
+
+func checkComputerBlockedText(text string) error {
+	for _, pat := range computerBlockedTextPatterns {
+		if pat.re.MatchString(text) {
+			return fmt.Errorf("computer_use: blocked text input (%s)", pat.reason)
+		}
+	}
+	return nil
+}
+
 type computerFrame struct {
-	ID       string
-	Path     string
-	Width    int
-	Height   int
-	Captured time.Time
+	ID            string
+	Path          string
+	Width         int
+	Height        int
+	LogicalWidth  int
+	LogicalHeight int
+	ScaleX        float64
+	ScaleY        float64
+	Captured      time.Time
+}
+
+func (f *computerFrame) toLogical(x, y int) (int, int) {
+	if f == nil {
+		return x, y
+	}
+	sx, sy := f.ScaleX, f.ScaleY
+	if sx <= 0 {
+		sx = 1
+	}
+	if sy <= 0 {
+		sy = 1
+	}
+	return int(math.Round(float64(x) / sx)), int(math.Round(float64(y) / sy))
+}
+
+func (f *computerFrame) toLogicalDelta(dx, dy int) (int, int) {
+	if f == nil {
+		return dx, dy
+	}
+	sx, sy := f.ScaleX, f.ScaleY
+	if sx <= 0 {
+		sx = 1
+	}
+	if sy <= 0 {
+		sy = 1
+	}
+	return int(math.Round(float64(dx) / sx)), int(math.Round(float64(dy) / sy))
 }
 
 type computerFrameStore struct {
@@ -36,6 +211,16 @@ func (s *computerFrameStore) set(f computerFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frame = &f
+}
+
+func (s *computerFrameStore) latest() *computerFrame {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frame == nil {
+		return nil
+	}
+	cp := *s.frame
+	return &cp
 }
 
 func (s *computerFrameStore) require(frameID string) (*computerFrame, error) {
@@ -50,21 +235,27 @@ func (s *computerFrameStore) require(frameID string) (*computerFrame, error) {
 	if time.Since(s.frame.Captured) > computerUseFrameTTL {
 		return nil, fmt.Errorf("frame stale; screenshot again")
 	}
-	return s.frame, nil
+	cp := *s.frame
+	return &cp, nil
 }
 
 var computerFrames = &computerFrameStore{}
 var computerFrameSeq atomic.Uint64
 
-// captureScreenshotFn is replaced in tests.
+// captureScreenshotFn and captureLogicalDisplaySizeFn are replaced in tests.
 var captureScreenshotFn = captureScreenshotDefault
+var captureLogicalDisplaySizeFn = captureLogicalDisplaySizeDefault
 
 func buildComputerUseTool() *agentcore.Tool {
+	return buildComputerUseToolWithPolicy(nil)
+}
+
+func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
 	return &agentcore.Tool{
 		Name: "computer_use",
 		Description: strings.Join([]string{
-			"Control visible desktop apps via accessibility APIs.",
-			"Actions: screenshot, wait, list_apps, get_app_state, focus_app, click, scroll, drag,",
+			"Control visible desktop apps via accessibility and native input APIs.",
+			"Actions: screenshot, inspect_ui, wait, list_apps, get_app_state, focus_app, click, scroll, drag,",
 			"type_text, press_key, set_value, secondary_action.",
 			"",
 			"For page content (navigate, click a link, fill a form) use browser, not this tool.",
@@ -72,9 +263,10 @@ func buildComputerUseTool() *agentcore.Tool {
 			"extension popups, native dialogs, and anything on screen that is not page DOM.",
 			"",
 			"Call screenshot before click/drag/secondary_action. Coordinates are pixels",
-			"in that screenshot (top-left origin). Frames expire after 30s.",
+			"in that screenshot (top-left origin); HiDPI/Retina scaling is converted automatically.",
+			"Frames expire after 30s. Use inspect_ui on macOS to query accessibility elements with coordinates.",
 			"",
-			"macOS: osascript/applescript. Linux: xdotool/wmctrl. Windows: PowerShell/user32.",
+			"macOS: cliclick/Quartz CGEvent/osascript. Linux: xdotool/ydotool/wmctrl. Windows: PowerShell/user32.",
 		}, "\n"),
 		Parameters: map[string]any{
 			"type": "object",
@@ -82,23 +274,24 @@ func buildComputerUseTool() *agentcore.Tool {
 				"action": map[string]any{
 					"type": "string",
 					"enum": []string{
-						"screenshot", "wait",
+						"screenshot", "inspect_ui", "wait",
 						"list_apps", "get_app_state", "focus_app", "click",
 						"scroll", "drag", "type_text", "press_key",
 						"set_value", "secondary_action",
 					},
 				},
-				"app":      map[string]any{"type": "string", "description": "App name (list_apps/get_app_state/focus_app)."},
-				"x":        map[string]any{"type": "integer", "description": "X coordinate in the last screenshot."},
-				"y":        map[string]any{"type": "integer", "description": "Y coordinate in the last screenshot."},
-				"text":     map[string]any{"type": "string", "description": "Text to type."},
-				"key":      map[string]any{"type": "string", "description": "Key name."},
-				"value":    map[string]any{"type": "string", "description": "Value to set."},
-				"dx":       map[string]any{"type": "integer", "description": "Drag delta X."},
-				"dy":       map[string]any{"type": "integer", "description": "Drag delta Y."},
-				"amount":   map[string]any{"type": "integer", "description": "Scroll amount."},
-				"frame_id": map[string]any{"type": "string", "description": "Screenshot frame this action refers to."},
-				"ms":       map[string]any{"type": "integer", "description": "Wait duration in milliseconds (action=wait, max 10000)."},
+				"app":          map[string]any{"type": "string", "description": "App name (get_app_state/focus_app/inspect_ui)."},
+				"x":            map[string]any{"type": "integer", "description": "X coordinate in the last screenshot."},
+				"y":            map[string]any{"type": "integer", "description": "Y coordinate in the last screenshot."},
+				"text":         map[string]any{"type": "string", "description": "Text to type."},
+				"key":          map[string]any{"type": "string", "description": "Key name or combo (e.g. return, cmd+c, ctrl+l)."},
+				"value":        map[string]any{"type": "string", "description": "Value to set."},
+				"dx":           map[string]any{"type": "integer", "description": "Drag delta X in screenshot pixels."},
+				"dy":           map[string]any{"type": "integer", "description": "Drag delta Y in screenshot pixels."},
+				"amount":       map[string]any{"type": "integer", "description": "Scroll amount (positive=up, negative=down)."},
+				"frame_id":     map[string]any{"type": "string", "description": "Screenshot frame this action refers to."},
+				"ms":           map[string]any{"type": "integer", "description": "Wait duration in milliseconds (action=wait, max 10000)."},
+				"max_elements": map[string]any{"type": "integer", "description": "Maximum UI elements to return for inspect_ui (default 60, max 150)."},
 			},
 			"required": []string{"action"},
 		},
@@ -110,37 +303,66 @@ func buildComputerUseTool() *agentcore.Tool {
 			switch p.Action {
 			case "screenshot":
 				return takeScreenshot()
+			case "inspect_ui":
+				if p.App != "" {
+					if err := policy.CheckApp(p.App); err != nil {
+						return nil, err
+					}
+				}
+				return inspectUI(p.App, p.MaxElements, computerFrames.latest())
 			case "wait":
 				return computerWait(p.MS)
 			case "list_apps":
 				return listApps()
 			case "get_app_state":
-				return getAppState(p.App)
-			case "focus_app":
-				return focusApp(p.App)
-			case "click":
-				if _, err := computerFrames.require(p.FrameID); err != nil {
+				if err := policy.CheckApp(p.App); err != nil {
 					return nil, err
 				}
-				return click(p.X, p.Y)
+				return getAppState(p.App)
+			case "focus_app":
+				if err := policy.CheckApp(p.App); err != nil {
+					return nil, err
+				}
+				return focusApp(p.App)
+			case "click":
+				frame, err := computerFrames.require(p.FrameID)
+				if err != nil {
+					return nil, err
+				}
+				lx, ly := frame.toLogical(p.X, p.Y)
+				return click(lx, ly)
 			case "scroll":
 				return scroll(p.Amount)
 			case "drag":
-				if _, err := computerFrames.require(p.FrameID); err != nil {
+				frame, err := computerFrames.require(p.FrameID)
+				if err != nil {
 					return nil, err
 				}
-				return drag(p.X, p.Y, p.DX, p.DY)
+				lx, ly := frame.toLogical(p.X, p.Y)
+				ldx, ldy := frame.toLogicalDelta(p.DX, p.DY)
+				return drag(lx, ly, ldx, ldy)
 			case "type_text":
+				if err := checkComputerBlockedText(p.Text); err != nil {
+					return nil, err
+				}
 				return typeTxt(p.Text)
 			case "press_key":
-				return pressK(p.Key)
-			case "set_value":
-				return setVal(p.Value)
-			case "secondary_action":
-				if _, err := computerFrames.require(p.FrameID); err != nil {
+				if err := checkComputerBlockedKeyCombo(p.Key); err != nil {
 					return nil, err
 				}
-				return rightClick(p.X, p.Y)
+				return pressK(p.Key)
+			case "set_value":
+				if err := checkComputerBlockedText(p.Value); err != nil {
+					return nil, err
+				}
+				return setVal(p.Value)
+			case "secondary_action":
+				frame, err := computerFrames.require(p.FrameID)
+				if err != nil {
+					return nil, err
+				}
+				lx, ly := frame.toLogical(p.X, p.Y)
+				return rightClick(lx, ly)
 			default:
 				return nil, fmt.Errorf("unknown action: %s", p.Action)
 			}
@@ -149,18 +371,19 @@ func buildComputerUseTool() *agentcore.Tool {
 }
 
 type computerUseArgs struct {
-	Action  string `json:"action"`
-	App     string `json:"app"`
-	X       int    `json:"x"`
-	Y       int    `json:"y"`
-	DX      int    `json:"dx"`
-	DY      int    `json:"dy"`
-	Amount  int    `json:"amount"`
-	Text    string `json:"text"`
-	Key     string `json:"key"`
-	Value   string `json:"value"`
-	FrameID string `json:"frame_id"`
-	MS      int    `json:"ms"`
+	Action      string `json:"action"`
+	App         string `json:"app"`
+	X           int    `json:"x"`
+	Y           int    `json:"y"`
+	DX          int    `json:"dx"`
+	DY          int    `json:"dy"`
+	Amount      int    `json:"amount"`
+	Text        string `json:"text"`
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	FrameID     string `json:"frame_id"`
+	MS          int    `json:"ms"`
+	MaxElements int    `json:"max_elements"`
 }
 
 func parseComputerUseArgs(args json.RawMessage) (computerUseArgs, error) {
@@ -176,7 +399,7 @@ func parseComputerUseArgs(args json.RawMessage) (computerUseArgs, error) {
 
 func takeScreenshot() (any, error) {
 	dir := filepath.Join(os.TempDir(), "covo-computer")
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("screenshot dir: %w", err)
 	}
 	id := fmt.Sprintf("f%d", computerFrameSeq.Add(1))
@@ -185,21 +408,61 @@ func takeScreenshot() (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	lw, lh := w, h
+	scaleX, scaleY := 1.0, 1.0
+	if dw, dh, ok := captureLogicalDisplaySizeFn(); ok && dw > 0 && dh > 0 && w > 0 && h > 0 {
+		sx := float64(w) / float64(dw)
+		sy := float64(h) / float64(dh)
+		if sx >= 0.5 && sx <= 4.0 && sy >= 0.5 && sy <= 4.0 {
+			lw, lh = dw, dh
+			scaleX, scaleY = sx, sy
+		}
+	}
 	computerFrames.set(computerFrame{
-		ID:       id,
-		Path:     path,
-		Width:    w,
-		Height:   h,
-		Captured: time.Now(),
+		ID:            id,
+		Path:          path,
+		Width:         w,
+		Height:        h,
+		LogicalWidth:  lw,
+		LogicalHeight: lh,
+		ScaleX:        scaleX,
+		ScaleY:        scaleY,
+		Captured:      time.Now(),
 	})
 	return map[string]any{
-		"action":   "screenshot",
-		"path":     path,
-		"width":    w,
-		"height":   h,
-		"frame_id": id,
-		"note":     "click/drag coordinates are pixels in this image (top-left origin). Inspect the PNG before clicking.",
+		"action":         "screenshot",
+		"path":           path,
+		"width":          w,
+		"height":         h,
+		"logical_width":  lw,
+		"logical_height": lh,
+		"scale_x":        scaleX,
+		"scale_y":        scaleY,
+		"frame_id":       id,
+		"note":           "click/drag coordinates are pixels in this image (top-left origin); HiDPI scaling is converted automatically. Inspect the PNG before clicking.",
 	}, nil
+}
+
+func captureLogicalDisplaySizeDefault() (int, int, bool) {
+	if runtime.GOOS != "darwin" {
+		return 0, 0, false
+	}
+	// Query primary display logical bounds via CoreGraphics JXA (fast, no Finder launch).
+	out, err := exec.Command("osascript", "-l", "JavaScript", "-e",
+		`ObjC.import("CoreGraphics"); var id = $.CGMainDisplayID(); var w = $.CGDisplayPixelsWide(id); var h = $.CGDisplayPixelsHigh(id); w + " " + h`).Output()
+	if err != nil {
+		return 0, 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) != 2 {
+		return 0, 0, false
+	}
+	w, err1 := strconv.Atoi(fields[0])
+	h, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
 }
 
 func computerWait(ms int) (any, error) {
@@ -405,9 +668,26 @@ func click(x, y int) (any, error) {
 	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to click at {%d, %d}`, x, y))
+		if lookPath("cliclick") {
+			err = runDesktop("cliclick", fmt.Sprintf("c:%d,%d", x, y))
+		} else {
+			script := fmt.Sprintf(`ObjC.import("CoreGraphics");
+var pt = $.CGPointMake(%d, %d);
+var down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, pt, $.kCGMouseButtonLeft);
+var up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, pt, $.kCGMouseButtonLeft);
+$.CGEventPost($.kCGHIDEventTap, down);
+$.CGEventPost($.kCGHIDEventTap, up);`, x, y)
+			err = runDesktop("osascript", "-l", "JavaScript", "-e", script)
+		}
 	case "linux":
-		err = runDesktop("xdotool", "mousemove", its(x), its(y), "click", "1")
+		if os.Getenv("WAYLAND_DISPLAY") != "" && lookPath("ydotool") {
+			err = runDesktop("ydotool", "mousemove", "--absolute", "-x", its(x), "-y", its(y))
+			if err == nil {
+				err = runDesktop("ydotool", "click", "0xC0")
+			}
+		} else {
+			err = runDesktop("xdotool", "mousemove", its(x), its(y), "click", "1")
+		}
 	case "windows":
 		err = runDesktop("powershell", "-NoProfile", "-Command", fmt.Sprintf(
 			`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position=New-Object Drawing.Point(%d,%d); Add-Type -MemberDefinition '[DllImport("user32.dll")]public static extern void mouse_event(int f,int x,int y,int d,int ei);' -Name W -Namespace S; [S.W]::mouse_event(2,0,0,0,0); [S.W]::mouse_event(4,0,0,0,0)`, x, y))
@@ -421,22 +701,24 @@ func click(x, y int) (any, error) {
 }
 
 func scroll(amount int) (any, error) {
+	if amount == 0 {
+		amount = -3
+	}
 	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		c := absI(amount)
-		err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to repeat %d times; key code %s; end repeat`, c, scrollKey(amount)))
+		script := fmt.Sprintf(`ObjC.import("CoreGraphics");
+var ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, %d);
+$.CGEventPost($.kCGHIDEventTap, ev);`, amount)
+		err = runDesktop("osascript", "-l", "JavaScript", "-e", script)
 	case "linux":
 		dir := "4"
 		if amount < 0 {
 			dir = "5"
 		}
-		err = runDesktop("xdotool", "click", dir)
+		err = runDesktop("xdotool", "click", "--repeat", its(absI(amount)), dir)
 	case "windows":
-		d := 120
-		if amount < 0 {
-			d = -120
-		}
+		d := 120 * amount
 		err = runDesktop("powershell", "-NoProfile", "-Command", fmt.Sprintf(
 			`Add-Type -MemberDefinition '[DllImport("user32.dll")]public static extern void mouse_event(int f,int x,int y,int d,int ei);' -Name W -Namespace S; [S.W]::mouse_event(0x0800,0,0,%d,0)`, d))
 	default:
@@ -452,10 +734,26 @@ func drag(x, y, dx, dy int) (any, error) {
 	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		err = runDesktop("osascript", "-e", fmt.Sprintf(
-			`tell app "System Events"; key down option; delay 0.1; click at {%d,%d}; delay 0.1; click at {%d,%d}; delay 0.1; key up option; end tell`, x, y, x+dx, y+dy))
+		if lookPath("cliclick") {
+			err = runDesktop("cliclick", fmt.Sprintf("dd:%d,%d", x, y), fmt.Sprintf("du:%d,%d", x+dx, y+dy))
+		} else {
+			script := fmt.Sprintf(`ObjC.import("CoreGraphics");
+var p0 = $.CGPointMake(%d, %d);
+var p1 = $.CGPointMake(%d, %d);
+$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p0, $.kCGMouseButtonLeft));
+delay(0.05);
+for (var i = 1; i <= 5; i++) {
+  var px = %d + (%d * i) / 5.0;
+  var py = %d + (%d * i) / 5.0;
+  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDragged, $.CGPointMake(px, py), $.kCGMouseButtonLeft));
+  delay(0.02);
+}
+$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p1, $.kCGMouseButtonLeft));`,
+				x, y, x+dx, y+dy, x, dx, y, dy)
+			err = runDesktop("osascript", "-l", "JavaScript", "-e", script)
+		}
 	case "linux":
-		err = runDesktop("xdotool", "mousedown", "1", "mousemove_relative", its(dx), its(dy), "mouseup", "1")
+		err = runDesktop("xdotool", "mousemove", its(x), its(y), "mousedown", "1", "mousemove_relative", "--", its(dx), its(dy), "mouseup", "1")
 	case "windows":
 		err = runDesktop("powershell", "-NoProfile", "-Command", fmt.Sprintf(
 			`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position=New-Object Drawing.Point(%d,%d); Add-Type -MemberDefinition '[DllImport("user32.dll")]public static extern void mouse_event(int f,int x,int y,int d,int ei);' -Name W -Namespace S; [S.W]::mouse_event(2,0,0,0,0); [System.Windows.Forms.Cursor]::Position=New-Object Drawing.Point(%d,%d); Start-Sleep -Milliseconds 100; [S.W]::mouse_event(4,0,0,0,0)`, x, y, x+dx, y+dy))
@@ -465,7 +763,7 @@ func drag(x, y, dx, dy int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"dragged": true, "dx": dx, "dy": dy}, nil
+	return map[string]any{"dragged": true, "x": x, "y": y, "dx": dx, "dy": dy}, nil
 }
 
 func typeTxt(text string) (any, error) {
@@ -474,7 +772,11 @@ func typeTxt(text string) (any, error) {
 	case "darwin":
 		err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to keystroke "%s"`, escapeAppleScriptString(text)))
 	case "linux":
-		err = runDesktop("xdotool", "type", text)
+		if os.Getenv("WAYLAND_DISPLAY") != "" && lookPath("ydotool") {
+			err = runDesktop("ydotool", "type", "--", text)
+		} else {
+			err = runDesktop("xdotool", "type", "--", text)
+		}
 	case "windows":
 		script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%s')`, escapeWinKeys(text))
 		err = runDesktop("powershell", "-NoProfile", "-Command", script)
@@ -487,14 +789,39 @@ func typeTxt(text string) (any, error) {
 	return map[string]any{"typed": text}, nil
 }
 
+func macModifierClause(mods []string) string {
+	if len(mods) == 0 {
+		return ""
+	}
+	var mapped []string
+	for _, m := range mods {
+		switch m {
+		case "cmd", "super":
+			mapped = append(mapped, "command down")
+		case "ctrl":
+			mapped = append(mapped, "control down")
+		case "alt":
+			mapped = append(mapped, "option down")
+		case "shift":
+			mapped = append(mapped, "shift down")
+		}
+	}
+	if len(mapped) == 0 {
+		return ""
+	}
+	return " using {" + strings.Join(mapped, ", ") + "}"
+}
+
 func pressK(key string) (any, error) {
 	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		if kc := macKeyCode(key); kc > 0 {
-			err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to key code %d`, kc))
+		mods, baseKey := normalizeKeyCombo(key)
+		using := macModifierClause(mods)
+		if kc := macKeyCode(baseKey); kc > 0 {
+			err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to key code %d%s`, kc, using))
 		} else {
-			err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to keystroke "%s"`, escapeAppleScriptString(key)))
+			err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to keystroke "%s"%s`, escapeAppleScriptString(baseKey), using))
 		}
 	case "linux":
 		err = runDesktop("xdotool", "key", key)
@@ -518,7 +845,7 @@ func setVal(value string) (any, error) {
 			err = runDesktop("osascript", "-e", `tell app "System Events" to keystroke "v" using command down`)
 		}
 	case "linux":
-		err = runDesktop("xdotool", "type", value)
+		err = runDesktop("xdotool", "type", "--", value)
 	case "windows":
 		if err = runDesktop("powershell", "-NoProfile", "-Command",
 			fmt.Sprintf(`[System.Windows.Forms.Clipboard]::SetText('%s')`, escapeWinKeys(value))); err == nil {
@@ -538,7 +865,15 @@ func rightClick(x, y int) (any, error) {
 	var err error
 	switch runtime.GOOS {
 	case "darwin":
-		err = runDesktop("osascript", "-e", fmt.Sprintf(`tell app "System Events" to click at {%d, %d} with option down`, x, y))
+		if lookPath("cliclick") {
+			err = runDesktop("cliclick", fmt.Sprintf("rc:%d,%d", x, y))
+		} else {
+			script := fmt.Sprintf(`ObjC.import("CoreGraphics");
+var pt = $.CGPointMake(%d, %d);
+$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventRightMouseDown, pt, $.kCGMouseButtonRight));
+$.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, $.kCGEventRightMouseUp, pt, $.kCGMouseButtonRight));`, x, y)
+			err = runDesktop("osascript", "-l", "JavaScript", "-e", script)
+		}
 	case "linux":
 		err = runDesktop("xdotool", "mousemove", its(x), its(y), "click", "3")
 	case "windows":
@@ -553,6 +888,104 @@ func rightClick(x, y int) (any, error) {
 	return map[string]any{"right_clicked": true, "x": x, "y": y}, nil
 }
 
+func inspectUI(app string, maxElements int, frame *computerFrame) (any, error) {
+	if maxElements <= 0 {
+		maxElements = 60
+	}
+	if maxElements > 150 {
+		maxElements = 150
+	}
+	if runtime.GOOS != "darwin" {
+		return nil, fmt.Errorf("inspect_ui is currently supported on macOS only (use screenshot on %s)", runtime.GOOS)
+	}
+	scaleX, scaleY := 1.0, 1.0
+	if frame != nil && frame.ScaleX > 0 && frame.ScaleY > 0 {
+		scaleX, scaleY = frame.ScaleX, frame.ScaleY
+	}
+	appTarget := "first application process whose frontmost is true"
+	if strings.TrimSpace(app) != "" {
+		appTarget = fmt.Sprintf(`first application process whose name is "%s"`, escapeAppleScriptString(strings.TrimSpace(app)))
+	}
+	script := fmt.Sprintf(`tell application "System Events"
+	set p to %s
+	set appName to name of p
+	set outLines to {appName}
+	if (count of windows of p) > 0 then
+		set w to front window of p
+		set elems to entire contents of w
+		set n to 0
+		repeat with e in elems
+			if n >= %d then exit repeat
+			try
+				set r to role of e
+				set t to ""
+				try
+					set t to title of e as text
+				end try
+				if t is "" then
+					try
+						set t to name of e as text
+					end try
+				end if
+				if t is "" then
+					try
+						set t to description of e as text
+					end try
+				end if
+				if t is not "" then
+					set pos to position of e
+					set sz to size of e
+					set end of outLines to (r & tab & t & tab & (item 1 of pos) & "," & (item 2 of pos) & "," & (item 1 of sz) & "," & (item 2 of sz))
+					set n to n + 1
+				end if
+			end try
+		end repeat
+	end if
+	set AppleScript's text item delimiters to linefeed
+	return outLines as text
+end tell`, appTarget, maxElements)
+	out, err := exec.Command("osascript", "-e", script).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("inspect_ui: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 {
+		return map[string]any{"app": app, "elements": []any{}}, nil
+	}
+	resolvedApp := strings.TrimSpace(lines[0])
+	elements := make([]map[string]any, 0, len(lines)-1)
+	for _, line := range lines[1:] {
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		nums := strings.Split(parts[2], ",")
+		if len(nums) != 4 {
+			continue
+		}
+		x, _ := strconv.Atoi(strings.TrimSpace(nums[0]))
+		y, _ := strconv.Atoi(strings.TrimSpace(nums[1]))
+		w, _ := strconv.Atoi(strings.TrimSpace(nums[2]))
+		h, _ := strconv.Atoi(strings.TrimSpace(nums[3]))
+		cx := int(math.Round((float64(x) + float64(w)/2.0) * scaleX))
+		cy := int(math.Round((float64(y) + float64(h)/2.0) * scaleY))
+		elements = append(elements, map[string]any{
+			"role":     parts[0],
+			"label":    parts[1],
+			"center_x": cx,
+			"center_y": cy,
+			"bounds":   map[string]int{"x": x, "y": y, "w": w, "h": h},
+		})
+	}
+	return map[string]any{
+		"app":      resolvedApp,
+		"count":    len(elements),
+		"scale_x":  scaleX,
+		"scale_y":  scaleY,
+		"elements": elements,
+	}, nil
+}
+
 func absI(n int) int {
 	if n < 0 {
 		return -n
@@ -560,12 +993,6 @@ func absI(n int) int {
 	return n
 }
 func its(n int) string { return fmt.Sprintf("%d", n) }
-func scrollKey(a int) string {
-	if a > 0 {
-		return "126"
-	}
-	return "125"
-}
 
 func macKeyCode(key string) int {
 	codes := map[string]int{

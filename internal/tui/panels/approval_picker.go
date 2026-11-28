@@ -1,6 +1,7 @@
 package panels
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 
@@ -60,6 +61,54 @@ func (picker *ApprovalPicker) options() []approvalOption {
 	return approvalOptions()
 }
 
+const maxApprovalPromptLines = 10
+
+func panelSurfaceStyle(palette *theme.Palette) (bg, reset string) {
+	if palette != nil && palette.Semantic != nil {
+		if params := theme.BgParams(palette.Semantic.UserMessageBg, palette.Mode); params != "" {
+			return "\x1b[" + params + "m", "\x1b[49m"
+		}
+	}
+	return "", ""
+}
+
+func wrapPanelText(text string, maxWidth int64, maxLines int) []string {
+	if maxWidth < 8 {
+		maxWidth = 8
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	rawLines := strings.Split(text, "\n")
+	var wrapped []string
+	for _, raw := range rawLines {
+		if raw == "" {
+			wrapped = append(wrapped, "")
+			continue
+		}
+		rest := raw
+		for core.VisibleWidth(rest) > maxWidth {
+			chunk := core.TruncateToWidth(rest, maxWidth, "")
+			if chunk == "" {
+				break
+			}
+			wrapped = append(wrapped, chunk)
+			rest = strings.TrimPrefix(rest, chunk)
+		}
+		if rest != "" {
+			wrapped = append(wrapped, rest)
+		}
+	}
+	if len(wrapped) == 0 {
+		return []string{""}
+	}
+	if maxLines > 0 && len(wrapped) > maxLines {
+		omitted := len(wrapped) - (maxLines - 1)
+		out := append([]string(nil), wrapped[:maxLines-1]...)
+		out = append(out, fmt.Sprintf("… (+%d more lines)", omitted))
+		return out
+	}
+	return wrapped
+}
+
 func (picker *ApprovalPicker) Render(width int64) []string {
 	picker.mu.RLock()
 	defer picker.mu.RUnlock()
@@ -69,13 +118,16 @@ func (picker *ApprovalPicker) Render(width int64) []string {
 	if panelWidth < 40 {
 		panelWidth = 40
 	}
+	innerWidth := int64(panelWidth - 4)
 
-	panelBackground := "\x1b[48;5;236m"
-	backgroundReset := "\x1b[49m"
+	panelBackground, backgroundReset := panelSurfaceStyle(palette)
 	borderTop := panelBackground + palette.BorderAccent.Render("╔"+strings.Repeat("═", panelWidth-2)+"╗") + backgroundReset
 	borderBottom := panelBackground + palette.BorderAccent.Render("╚"+strings.Repeat("═", panelWidth-2)+"╝") + backgroundReset
 	borderLine := func(text string) string {
-		padding := panelWidth - int(core.VisibleWidth(text)) - 4
+		if core.VisibleWidth(text) > innerWidth {
+			text = core.TruncateToWidth(text, innerWidth, "…")
+		}
+		padding := int(innerWidth - core.VisibleWidth(text))
 		if padding < 0 {
 			padding = 0
 		}
@@ -89,9 +141,11 @@ func (picker *ApprovalPicker) Render(width int64) []string {
 	body := []string{
 		borderTop,
 		borderLine(palette.Accent.Render(title)),
-		borderLine(palette.Dim.Render(core.TruncateToWidth(picker.prompt, int64(panelWidth-4), "…"))),
-		borderLine(""),
 	}
+	for _, promptLine := range wrapPanelText(picker.prompt, innerWidth, maxApprovalPromptLines) {
+		body = append(body, borderLine(palette.Dim.Render(promptLine)))
+	}
+	body = append(body, borderLine(""))
 	for index, option := range picker.options() {
 		radio := palette.Dim.Render("(○)")
 		label := palette.Dim.Render(option.label)

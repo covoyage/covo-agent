@@ -29,7 +29,9 @@ func (s *interactiveSession) openSubagentView(id string) {
 	if _, ok := views.Get(id); !ok {
 		return
 	}
-	s.setSubagentViewOpen(id)
+	// Close any previously open sub-agent view first so sibling navigation
+	// never leaks overlays or 500ms refresh ticker goroutines.
+	s.closeActiveSubagentView()
 
 	var (
 		mu     sync.Mutex
@@ -39,18 +41,21 @@ func (s *interactiveSession) openSubagentView(id string) {
 	)
 	closePanel := func() {
 		mu.Lock()
-		defer mu.Unlock()
 		if closed {
+			mu.Unlock()
 			return
 		}
 		closed = true
 		gen++
-		s.clearSubagentViewOpen()
-		if ov != nil {
-			loadUIBus().ClosePanel(ov)
-			ov = nil
+		toClose := ov
+		ov = nil
+		mu.Unlock()
+		s.clearSubagentViewOpen(id)
+		if toClose != nil {
+			loadUIBus().ClosePanel(toClose)
 		}
 	}
+	s.setSubagentViewOpen(id, closePanel)
 	open := func(entryID string) {
 		e, ok := views.Get(entryID)
 		if !ok {
@@ -79,6 +84,7 @@ func (s *interactiveSession) openSubagentView(id string) {
 				return
 			}
 			next := (idx + dir + len(entries)) % len(entries)
+			closePanel()
 			go s.openSubagentView(entries[next].ID())
 		},
 			func(msg string) bool { // steer: deliver input to the running child
@@ -187,28 +193,91 @@ func (s *interactiveSession) cycleSubagentView(dir int) {
 	s.openSubagentView(target)
 }
 
-func (s *interactiveSession) setSubagentViewOpen(id string) {
+func (s *interactiveSession) setSubagentViewOpen(id string, closer func()) {
 	s.subagentViewMu.Lock()
 	s.subagentViewOpenID = id
+	s.subagentViewClose = closer
 	s.subagentViewMu.Unlock()
 }
 
-func (s *interactiveSession) clearSubagentViewOpen() {
+func (s *interactiveSession) closeActiveSubagentView() {
 	s.subagentViewMu.Lock()
+	closer := s.subagentViewClose
+	s.subagentViewClose = nil
 	s.subagentViewOpenID = ""
+	s.subagentViewMu.Unlock()
+	if closer != nil {
+		closer()
+	}
+}
+
+func (s *interactiveSession) clearSubagentViewOpen(id string) {
+	s.subagentViewMu.Lock()
+	if s.subagentViewOpenID == id {
+		s.subagentViewOpenID = ""
+		s.subagentViewClose = nil
+	}
 	s.subagentViewMu.Unlock()
 }
 
 var subagentIDRe = subagentIDPattern()
 
 func subagentIDPattern() *regexp.Regexp {
-	return regexp.MustCompile(`"id"\s*:\s*"((?:sub|agent)-\d+)"`)
+	return regexp.MustCompile(`"(?:subagent_)?id"\s*:\s*"((?:sub|agent)-\d+)"`)
+}
+
+// resolveSubagentClickTarget picks what clicking a sessions_spawn /
+// sessions_spawn_batch tool row should open: a single resolved subagent ID
+// ("open"), the dashboard chooser ("dashboard"), or "" to fall through.
+func resolveSubagentClickTarget(detail string, views *agent.SubagentViewRegistry) (action string, id string) {
+	if views == nil {
+		return "", ""
+	}
+	// 1) Result JSON carries explicit subagent id(s) (sync, background, or batch).
+	seen := make(map[string]bool)
+	var matched []string
+	for _, m := range subagentIDRe.FindAllStringSubmatch(detail, -1) {
+		if len(m) >= 2 && !seen[m[1]] {
+			if _, ok := views.Get(m[1]); ok {
+				seen[m[1]] = true
+				matched = append(matched, m[1])
+			}
+		}
+	}
+	if len(matched) == 1 {
+		return "open", matched[0]
+	}
+	if len(matched) > 1 {
+		return "dashboard", ""
+	}
+	// 2) Still-running row (no result yet): prefer live children.
+	all := views.List()
+	var live []*agent.SubagentViewEntry
+	for _, e := range all {
+		if e.Live() {
+			live = append(live, e)
+		}
+	}
+	if len(live) == 1 {
+		return "open", live[0].ID()
+	}
+	if len(live) > 1 {
+		return "dashboard", ""
+	}
+	// 3) Completed fallback when detail omitted an explicit id.
+	if len(all) == 1 {
+		return "open", all[0].ID()
+	}
+	if len(all) > 1 {
+		return "dashboard", ""
+	}
+	return "", ""
 }
 
 // installSubagentViewClickHandler wires the chat-history tool-row click hook:
-// clicking a sessions_spawn tool row whose result carries a background
-// sub-agent id opens that sub-agent's live transcript view. Clicks on rows
-// without a resolvable view fall through to the default expand/collapse.
+// clicking a sessions_spawn / sessions_spawn_batch tool row opens the
+// corresponding sub-agent transcript view (or dashboard chooser when multiple
+// children apply). Clicks without any resolvable view fall through.
 func (s *interactiveSession) installSubagentViewClickHandler() {
 	if s.app == nil || s.app.History() == nil {
 		return
@@ -217,34 +286,16 @@ func (s *interactiveSession) installSubagentViewClickHandler() {
 		if !strings.Contains(meta, "sessions_spawn") {
 			return false
 		}
-		views := s.currentSubagentViews()
-		if views == nil {
-			return false
-		}
-		// 1) Finished/background rows carry the sub-agent id in the result.
-		if m := subagentIDRe.FindStringSubmatch(detail); len(m) >= 2 {
-			if _, ok := views.Get(m[1]); ok {
-				go s.openSubagentView(m[1])
-				return true
-			}
-		}
-		// 2) Still-running row (no result yet): with a single live child it
-		// is unambiguous — open it.
-		var live []*agent.SubagentViewEntry
-		for _, e := range views.List() {
-			if e.Live() {
-				live = append(live, e)
-			}
-		}
-		if len(live) == 1 {
-			go s.openSubagentView(live[0].ID())
+		action, id := resolveSubagentClickTarget(detail, s.currentSubagentViews())
+		switch action {
+		case "open":
+			go s.openSubagentView(id)
 			return true
-		}
-		// 3) Ambiguous (multiple live children): open the dashboard chooser.
-		if len(live) > 1 {
+		case "dashboard":
 			go s.openDashboard()
 			return true
+		default:
+			return false
 		}
-		return false
 	})
 }

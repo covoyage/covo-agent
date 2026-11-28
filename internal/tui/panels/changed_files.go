@@ -54,7 +54,7 @@ func NewChangedFilesPanel(entries func() []FileChange, workingDir string) *Chang
 		"tree.up":       {DefaultKeys: []terminal.KeyID{"up", "ctrl+p"}},
 		"tree.down":     {DefaultKeys: []terminal.KeyID{"down", "ctrl+n"}},
 		"tree.confirm":  {DefaultKeys: []terminal.KeyID{"enter"}},
-		"tree.cancel":   {DefaultKeys: []terminal.KeyID{"esc"}},
+		"tree.cancel":   {DefaultKeys: []terminal.KeyID{"escape"}},
 		"tree.collapse": {DefaultKeys: []terminal.KeyID{"h", "left"}},
 		"tree.expand":   {DefaultKeys: []terminal.KeyID{"l", "right"}},
 		"tree.refresh":  {DefaultKeys: []terminal.KeyID{"r"}},
@@ -114,6 +114,10 @@ func (p *ChangedFilesPanel) processKeys(data string) {
 func (p *ChangedFilesPanel) moveSelected(delta int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.flat) == 0 {
+		p.selected = 0
+		return
+	}
 	p.selected += delta
 	if p.selected < 0 {
 		p.selected = 0

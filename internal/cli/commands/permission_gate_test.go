@@ -87,7 +87,11 @@ func TestExecutionAndMutationToolsRequireApproval(t *testing.T) {
 func TestCancelledApprovalCallbackCannotApproveNextRequest(t *testing.T) {
 	gate := NewPermissionGate(nil)
 	callbacks := make(chan func(ApprovalChoice), 2)
-	gate.showApprovalOverlay = func(_ string, choose func(ApprovalChoice), _ func()) { callbacks <- choose }
+	dismissed := make(chan struct{}, 4)
+	gate.showApprovalOverlay = func(_ string, choose func(ApprovalChoice), _ func()) func() {
+		callbacks <- choose
+		return func() { dismissed <- struct{}{} }
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan bool, 1)
 	go func() { first <- gate.Checker()(ctx, "write_file", []byte(`{"path":"first"}`)) }()
@@ -95,6 +99,11 @@ func TestCancelledApprovalCallbackCannotApproveNextRequest(t *testing.T) {
 	cancel()
 	if <-first {
 		t.Fatal("cancelled request approved")
+	}
+	select {
+	case <-dismissed:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled approval did not dismiss its overlay")
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
 	defer cancel2()

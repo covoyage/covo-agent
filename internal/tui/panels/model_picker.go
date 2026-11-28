@@ -183,7 +183,7 @@ func NewModelPicker(currentProvider, currentModel string, backend ModelPickerBac
 			"picker.up":      {DefaultKeys: []string{"up", "ctrl+p"}},
 			"picker.down":    {DefaultKeys: []string{"down", "ctrl+n"}},
 			"picker.confirm": {DefaultKeys: []string{"enter"}},
-			"picker.back":    {DefaultKeys: []string{"esc"}},
+			"picker.back":    {DefaultKeys: []string{"escape"}},
 			"picker.delete":  {DefaultKeys: []string{"backspace", "ctrl+h"}},
 		}),
 	}
@@ -233,8 +233,8 @@ func (p *ModelPicker) Update(msg core.Msg) core.Cmd {
 			p.step = modelPickerManual
 			p.manualInput = p.defaultModel
 			p.resetCaretToEndLocked()
-			p.mu.Unlock()
 			p.cursorTickActive = true
+			p.mu.Unlock()
 			return cursorTickCmd()
 		}
 		p.step = modelPickerModels
@@ -244,8 +244,8 @@ func (p *ModelPicker) Update(msg core.Msg) core.Cmd {
 		p.modelOffset = 0
 		p.applyModelFilterLocked()
 		p.resetCaretToEndLocked()
-		p.mu.Unlock()
 		p.cursorTickActive = true
+		p.mu.Unlock()
 		return cursorTickCmd()
 	case customModelsLoadedMsg:
 		p.mu.Lock()
@@ -262,8 +262,8 @@ func (p *ModelPicker) Update(msg core.Msg) core.Cmd {
 			p.step = modelPickerManual
 			p.manualInput = p.defaultModel
 			p.resetCaretToEndLocked()
-			p.mu.Unlock()
 			p.cursorTickActive = true
+			p.mu.Unlock()
 			return cursorTickCmd()
 		}
 		p.step = modelPickerCustomModels
@@ -274,16 +274,18 @@ func (p *ModelPicker) Update(msg core.Msg) core.Cmd {
 		p.modelOffset = 0
 		p.applyModelFilterLocked()
 		p.resetCaretToEndLocked()
-		p.mu.Unlock()
 		p.cursorTickActive = true
+		p.mu.Unlock()
 		return cursorTickCmd()
 	}
 
-	p.mu.RLock()
-	step := p.step
-	p.mu.RUnlock()
-	if isTextInputStep(step) && !p.cursorTickActive {
+	p.mu.Lock()
+	startTick := isTextInputStep(p.step) && !p.cursorTickActive
+	if startTick {
 		p.cursorTickActive = true
+	}
+	p.mu.Unlock()
+	if startTick {
 		cmd = core.Batch(cmd, cursorTickCmd())
 	}
 	return cmd
@@ -379,10 +381,10 @@ func (p *ModelPicker) processKey(key terminal.Key) core.Cmd {
 			if key.Rune == '/' {
 				p.enterProviderSearch()
 			}
-			if key.Name == "pgup" {
+			if key.Name == "pgup" || key.Name == "pageUp" || key.Name == "pageup" {
 				p.pageProvider(-1)
 			}
-			if key.Name == "pgdn" {
+			if key.Name == "pgdn" || key.Name == "pageDown" || key.Name == "pagedown" {
 				p.pageProvider(1)
 			}
 		}
@@ -394,11 +396,13 @@ func (p *ModelPicker) processKey(key terminal.Key) core.Cmd {
 		}
 	}
 
-	p.mu.RLock()
-	afterStep := p.step
-	p.mu.RUnlock()
-	if isTextInputStep(afterStep) && !p.cursorTickActive {
+	p.mu.Lock()
+	startTick := isTextInputStep(p.step) && !p.cursorTickActive
+	if startTick {
 		p.cursorTickActive = true
+	}
+	p.mu.Unlock()
+	if startTick {
 		cmd = core.Batch(cmd, cursorTickCmd())
 	}
 	return cmd

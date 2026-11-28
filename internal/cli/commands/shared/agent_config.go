@@ -74,6 +74,45 @@ func RemoteFromFlag(raw string) *workspace.RemoteSpec {
 	return spec
 }
 
+// ComputerUsePolicyFromConfig converts cli.ComputerUsePolicyConfig into tools.ComputerUsePolicy.
+func ComputerUsePolicyFromConfig(cfg *cli.Config) *agenttools.ComputerUsePolicy {
+	if cfg == nil || cfg.ComputerUsePolicy == nil {
+		return nil
+	}
+	return &agenttools.ComputerUsePolicy{
+		DefaultAppAccess: cfg.ComputerUsePolicy.DefaultAppAccess,
+		AllowedApps:      append([]string(nil), cfg.ComputerUsePolicy.AllowedApps...),
+		DeniedApps:       append([]string(nil), cfg.ComputerUsePolicy.DeniedApps...),
+	}
+}
+
+// BrowserPolicyFromConfig converts cli.BrowserPolicyConfig into tools.BrowserPolicyConfig.
+func BrowserPolicyFromConfig(cfg *cli.Config) *agenttools.BrowserPolicyConfig {
+	if cfg == nil || cfg.BrowserPolicy == nil {
+		return nil
+	}
+	out := &agenttools.BrowserPolicyConfig{}
+	if cfg.BrowserPolicy.DefaultOriginPolicy != nil {
+		d := *cfg.BrowserPolicy.DefaultOriginPolicy
+		out.DefaultOriginPolicy = &agenttools.BrowserOriginPolicy{
+			Access:    d.Access,
+			Downloads: d.Downloads,
+			Uploads:   d.Uploads,
+		}
+	}
+	if len(cfg.BrowserPolicy.Origins) > 0 {
+		out.Origins = make(map[string]agenttools.BrowserOriginPolicy, len(cfg.BrowserPolicy.Origins))
+		for k, v := range cfg.BrowserPolicy.Origins {
+			out.Origins[k] = agenttools.BrowserOriginPolicy{
+				Access:    v.Access,
+				Downloads: v.Downloads,
+				Uploads:   v.Uploads,
+			}
+		}
+	}
+	return out
+}
+
 // AuxiliaryConfigFromCLI converts cli.AuxiliaryConfig to agent.AuxiliaryConfig.
 // Returns nil when no auxiliary config is set, so the agent falls back to the
 // main provider/model for all auxiliary tasks.

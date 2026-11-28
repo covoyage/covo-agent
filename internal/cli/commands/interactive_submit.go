@@ -59,6 +59,11 @@ func (s *interactiveSession) dispatchInput(ctx context.Context, trimmed string) 
 		return
 	}
 
+	// Route reply to an active TUI ask_user / handoff free-text prompt.
+	if s.deliverComposerReply(trimmed) {
+		return
+	}
+
 	if strings.HasPrefix(trimmed, "!!") && trimmed != "!!" {
 		cmdStr := strings.TrimSpace(trimmed[2:])
 		if cmdStr != "" {

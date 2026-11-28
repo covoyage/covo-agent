@@ -106,8 +106,17 @@ func (p *SubagentViewPanel) Render(width int64) []string {
 	return out
 }
 
-// Update handles key input (core.Updatable).
+// Update handles key and paste input (core.Updatable).
 func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
+	if pasteMsg, ok := msg.(core.PasteMsg); ok {
+		p.mu.Lock()
+		if p.steerMode && pasteMsg.Text != "" {
+			clean := strings.ReplaceAll(strings.ReplaceAll(pasteMsg.Text, "\r\n", " "), "\n", " ")
+			p.steerBuf = append(p.steerBuf, []rune(clean)...)
+		}
+		p.mu.Unlock()
+		return nil
+	}
 	keyMsg, ok := msg.(core.KeyMsg)
 	if !ok {
 		return nil
@@ -116,8 +125,9 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 	if len(keys) == 0 {
 		return nil
 	}
+
+	var action func()
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	lines := transcriptLines(p.entry.Messages(), p.width)
 	height := panelBodyHeight(int(p.width))
 	maxOffset := len(lines) - height
@@ -129,19 +139,22 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 		if key.IsRelease() {
 			continue
 		}
-		// Steer composition mode captures all printable input.
+		// Steer composition mode captures all printable input (including multi-rune IME batches).
 		if p.steerMode {
 			switch {
 			case key.Name == "escape":
 				p.steerMode = false
 				p.steerBuf = nil
+				p.mu.Unlock()
 				return nil
 			case key.Name == "enter":
-				msg := strings.TrimSpace(string(p.steerBuf))
+				text := strings.TrimSpace(string(p.steerBuf))
 				p.steerMode = false
 				p.steerBuf = nil
-				if msg != "" && p.onSteer != nil {
-					p.onSteer(msg)
+				onSteer := p.onSteer
+				p.mu.Unlock()
+				if text != "" && onSteer != nil {
+					onSteer(text)
 				}
 				return nil
 			case key.Name == "backspace":
@@ -151,13 +164,18 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 			case key.Rune != 0 && key.Mods&terminal.ModCtrl == 0:
 				p.steerBuf = append(p.steerBuf, key.Rune)
 			}
-			return nil
+			continue
 		}
 		switch key.Name {
 		case "escape", "q", "p":
 			// Return to the main agent view.
 			if p.onClose != nil {
-				p.onClose()
+				fn := p.onClose
+				action = fn
+			}
+			p.mu.Unlock()
+			if action != nil {
+				action()
 			}
 			return nil
 		case "s":
@@ -166,11 +184,17 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 				p.steerMode = true
 				p.steerBuf = nil
 			}
+			p.mu.Unlock()
 			return nil
 		case "x":
 			// Interrupt the running child in place.
 			if p.entry.Live() && p.onInterrupt != nil {
-				p.onInterrupt()
+				fn := p.onInterrupt
+				action = func() { _ = fn() }
+			}
+			p.mu.Unlock()
+			if action != nil {
+				action()
 			}
 			return nil
 		case "up", "k":
@@ -181,12 +205,12 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 			if p.offset > 0 {
 				p.offset--
 			}
-		case "pgup":
+		case "pgup", "pageUp", "pageup":
 			p.offset += height
 			if p.offset > maxOffset {
 				p.offset = maxOffset
 			}
-		case "pgdown", "pagedown":
+		case "pgdown", "pageDown", "pagedown":
 			p.offset -= height
 			if p.offset < 0 {
 				p.offset = 0
@@ -197,13 +221,19 @@ func (p *SubagentViewPanel) Update(msg core.Msg) core.Cmd {
 			p.offset = 0
 		case "left":
 			if p.onPeer != nil {
-				p.onPeer(-1)
+				fn := p.onPeer
+				action = func() { fn(-1) }
 			}
 		case "right":
 			if p.onPeer != nil {
-				p.onPeer(1)
+				fn := p.onPeer
+				action = func() { fn(1) }
 			}
 		}
+	}
+	p.mu.Unlock()
+	if action != nil {
+		action()
 	}
 	return nil
 }

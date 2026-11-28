@@ -90,6 +90,11 @@ type interactiveSession struct {
 	// Subagent view state: which sub-agent transcript panel is open ("" = none).
 	subagentViewMu     sync.Mutex
 	subagentViewOpenID string
+	subagentViewClose  func()
+	// Pending composer text-reply channel for TUI-routed ask_user / handoff
+	// prompts (avoids reading os.Stdin while TUI raw mode owns it).
+	textReplyMu        sync.Mutex
+	textReplyCh        chan string
 	pasteStore         *agentui.PasteStore
 	composerDrafts     map[string]component.EditorDraft
 	restoredMessages   []agentcore.Message
@@ -379,6 +384,8 @@ func (s *interactiveSession) run() {
 		ExecutionMode:            shared.ExecModeFromConfig(s.cfg),
 		Concurrency:              int64(shared.ConcurrencyFromConfig(s.cfg)),
 		ComputerUse:              shared.ComputerUseFromConfig(s.cfg),
+		ComputerUsePolicy:        shared.ComputerUsePolicyFromConfig(s.cfg),
+		BrowserPolicy:            shared.BrowserPolicyFromConfig(s.cfg),
 		ContextEngine:            shared.ContextEngineFromConfig(s.cfg),
 		MCPServers:               shared.MCPAgentConfig(s.cfg),
 		ApprovalCfg:              shared.ApprovalConfigFromCLI(s.cfg, s.opts.Yolo),

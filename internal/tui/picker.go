@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/covoyage/covonaut/tui/core"
 	"github.com/covoyage/covonaut/tui/terminal"
@@ -167,13 +168,25 @@ func (p *Picker) SetSelected(idx int) {
 }
 
 // OnSelect 设置选中回调。
-func (p *Picker) OnSelect(fn func(PickerItem)) { p.onSelect = fn }
+func (p *Picker) OnSelect(fn func(PickerItem)) {
+	p.mu.Lock()
+	p.onSelect = fn
+	p.mu.Unlock()
+}
 
 // OnCancel 设置取消回调。
-func (p *Picker) OnCancel(fn func()) { p.onCancel = fn }
+func (p *Picker) OnCancel(fn func()) {
+	p.mu.Lock()
+	p.onCancel = fn
+	p.mu.Unlock()
+}
 
 // OnToggle 设置多选切换回调。
-func (p *Picker) OnToggle(fn func(PickerItem)) { p.onToggle = fn }
+func (p *Picker) OnToggle(fn func(PickerItem)) {
+	p.mu.Lock()
+	p.onToggle = fn
+	p.mu.Unlock()
+}
 
 // SetSearching toggles inline filter mode. When enabled, printable keys
 // update the query instead of waiting for "/".
@@ -187,7 +200,11 @@ func (p *Picker) SetSearching(on bool) {
 func (p *Picker) Invalidate() {}
 
 // Searching reports whether inline filter mode is active.
-func (p *Picker) Searching() bool { return p.searching }
+func (p *Picker) Searching() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.searching
+}
 
 // Update 实现 core.Updatable。
 func (p *Picker) Update(msg core.Msg) core.Cmd {
@@ -283,6 +300,7 @@ type cursorTickMsg struct {
 
 func cursorTickCmd() core.Cmd {
 	return func() core.Msg {
+		time.Sleep(500 * time.Millisecond)
 		return cursorTickMsg{}
 	}
 }
@@ -321,6 +339,14 @@ func (p *Picker) handleKey(data string) core.Cmd {
 			case key.Name == "down":
 				p.moveLocked(1)
 			case key.Name == "escape":
+				if p.search == "" && p.onCancel != nil {
+					cancelFn := p.onCancel
+					p.searching = false
+					p.mu.Unlock()
+					cancelFn()
+					p.mu.Lock()
+					return nil
+				}
 				p.searching = false
 				p.search = ""
 				p.selected = 0
@@ -328,7 +354,7 @@ func (p *Picker) handleKey(data string) core.Cmd {
 				p.applyFilterLocked()
 			case key.Name == "backspace":
 				if len(p.search) > 0 {
-					p.search = p.search[:len(p.search)-1]
+					p.search = trimLastRune(p.search)
 					p.selected = 0
 					p.offset = 0
 					p.applyFilterLocked()

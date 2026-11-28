@@ -36,8 +36,13 @@ type HotkeyRouterConfig struct {
 	// AllowSubagentSwitch guards the switch: when set and returning false
 	// (e.g. the composer has a draft), the shortcut is ignored.
 	AllowSubagentSwitch func() bool
-	Suggestions         *SuggestionsManager
-	QuitWindow          time.Duration
+	// EditorHasDraft reports whether the composer currently holds non-empty
+	// text. When true, shortcuts that collide with readline editor keys
+	// (Ctrl+D delete-char, Ctrl+E line-end, Ctrl+Y yank) stay with the editor
+	// instead of double-firing global actions.
+	EditorHasDraft func() bool
+	Suggestions    *SuggestionsManager
+	QuitWindow     time.Duration
 }
 
 // HotkeyRouter dispatches application-level keyboard shortcuts.
@@ -68,8 +73,12 @@ func (router *HotkeyRouter) HandleInput(data string) {
 	switch {
 	case terminal.MatchesKey(data, "ctrl+/"):
 		invoke(router.config.OpenKeyHelp)
-	case terminal.MatchesKey(data, "ctrl+q") || terminal.MatchesKey(data, "ctrl+d"):
+	case terminal.MatchesKey(data, "ctrl+q"):
 		router.handleQuit()
+	case terminal.MatchesKey(data, "ctrl+d"):
+		if !router.editorHasDraft() {
+			router.handleQuit()
+		}
 	case terminal.MatchesKey(data, "ctrl+o"):
 		invoke(router.config.OpenSessions)
 	case terminal.MatchesKey(data, "ctrl+t"):
@@ -81,9 +90,13 @@ func (router *HotkeyRouter) HandleInput(data string) {
 	case terminal.MatchesKey(data, "ctrl+p"):
 		invoke(router.config.OpenModelPicker)
 	case terminal.MatchesKey(data, "ctrl+y"):
-		invoke(router.config.OpenSessionTree)
+		if !router.editorHasDraft() {
+			invoke(router.config.OpenSessionTree)
+		}
 	case terminal.MatchesKey(data, "ctrl+e"):
-		invoke(router.config.OpenEditor)
+		if !router.editorHasDraft() {
+			invoke(router.config.OpenEditor)
+		}
 	case terminal.MatchesKey(data, "ctrl+g"):
 		invoke(router.config.OpenChangedFiles)
 	case terminal.MatchesKey(data, "ctrl+r"):
@@ -137,6 +150,10 @@ func (router *HotkeyRouter) handleQuit() {
 
 func (router *HotkeyRouter) allowSubagentSwitch() bool {
 	return router.config.AllowSubagentSwitch == nil || router.config.AllowSubagentSwitch()
+}
+
+func (router *HotkeyRouter) editorHasDraft() bool {
+	return router.config.EditorHasDraft != nil && router.config.EditorHasDraft()
 }
 
 func invoke(callback func()) {

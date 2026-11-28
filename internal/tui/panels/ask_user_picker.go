@@ -40,13 +40,16 @@ func (picker *AskUserPicker) Render(width int64) []string {
 	if panelWidth < 40 {
 		panelWidth = 40
 	}
+	innerWidth := int64(panelWidth - 4)
 
-	panelBackground := "\x1b[48;5;236m"
-	backgroundReset := "\x1b[49m"
+	panelBackground, backgroundReset := panelSurfaceStyle(palette)
 	borderTop := panelBackground + palette.BorderAccent.Render("╔"+strings.Repeat("═", panelWidth-2)+"╗") + backgroundReset
 	borderBottom := panelBackground + palette.BorderAccent.Render("╚"+strings.Repeat("═", panelWidth-2)+"╝") + backgroundReset
 	borderLine := func(text string) string {
-		padding := panelWidth - int(core.VisibleWidth(text)) - 4
+		if core.VisibleWidth(text) > innerWidth {
+			text = core.TruncateToWidth(text, innerWidth, "…")
+		}
+		padding := int(innerWidth - core.VisibleWidth(text))
 		if padding < 0 {
 			padding = 0
 		}
@@ -56,9 +59,11 @@ func (picker *AskUserPicker) Render(width int64) []string {
 	body := []string{
 		borderTop,
 		borderLine(palette.Accent.Render(i18n.T("ask_user.title"))),
-		borderLine(palette.Dim.Render(core.TruncateToWidth(picker.question, int64(panelWidth-4), "…"))),
-		borderLine(""),
 	}
+	for _, questionLine := range wrapPanelText(picker.question, innerWidth, maxApprovalPromptLines) {
+		body = append(body, borderLine(palette.Dim.Render(questionLine)))
+	}
+	body = append(body, borderLine(""))
 	for index, option := range picker.options {
 		radio := palette.Dim.Render("(○)")
 		label := palette.Dim.Render(option)

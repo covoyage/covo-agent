@@ -72,7 +72,9 @@ func (footer *StickyFooter) SetPlanStore(store func() []PlanItem) {
 // footer's live sub-agent bottom strip. Return
 // nil/empty to hide the line.
 func (footer *StickyFooter) SetSubagentsProvider(store func() []FooterSubagent) {
+	footer.mu.Lock()
 	footer.subagents = store
+	footer.mu.Unlock()
 }
 
 // FooterSubagent is one sub-agent row in the footer strip.

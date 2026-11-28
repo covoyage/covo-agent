@@ -248,19 +248,43 @@ func (s *interactiveSession) openHistorySearch() {
 		return
 	}
 	history := s.app.History()
+	type searchHighlighter interface {
+		SetSearchHighlight(string)
+	}
+	type matchJumper interface {
+		JumpToMessageMatch(msgIndex int, query string, fallbackWidth int64)
+	}
 	var ov chat.OverlayRef
 	closeOverlay := func() {
 		loadUIBus().ClosePanel(ov)
 	}
-	overlay := agentui.NewHistorySearchOverlay(history, func(match agentui.HistoryMatch) {
-		history.RevealThroughMessage(match.MsgIndex)
-		_ = history.Render(80)
-		if start, _, ok := history.MessageLineRange(match.MsgIndex); ok {
-			history.JumpToAbsoluteLine(int64(start + match.LineIndex))
+	var overlay *agentui.HistorySearchOverlay
+	overlay = agentui.NewHistorySearchOverlay(history, func(match agentui.HistoryMatch) {
+		query := ""
+		if overlay != nil {
+			query = overlay.Query()
+		}
+		if hl, ok := any(history).(searchHighlighter); ok {
+			hl.SetSearchHighlight(query)
+		}
+		cols, _ := s.app.TerminalSize()
+		if cols <= 0 {
+			cols = 80
+		}
+		if jumper, ok := any(history).(matchJumper); ok {
+			jumper.JumpToMessageMatch(match.MsgIndex, query, cols)
+		} else {
+			history.RevealThroughMessage(match.MsgIndex)
+			_ = history.Render(cols)
+			if start, _, ok := history.MessageLineRange(match.MsgIndex); ok {
+				history.JumpToAbsoluteLine(int64(start + match.LineIndex))
+			}
 		}
 		loadUIBus().Host().RequestRender()
 	}, func() {
-		history.RevealThroughMessage(-1)
+		if hl, ok := any(history).(searchHighlighter); ok {
+			hl.SetSearchHighlight("")
+		}
 		closeOverlay()
 	})
 	ov = loadUIBus().ShowPanel(overlay, 80, 20)
@@ -441,10 +465,13 @@ func (s *interactiveSession) installHotkeyRouter() {
 		SubagentPrev:       func() { s.cycleSubagentView(-1) },
 		SubagentNext:       func() { s.cycleSubagentView(1) },
 		AllowSubagentSwitch: func() bool {
-			// codex-style guard: never steal alt+arrows while the composer
-			// holds a draft.
+			// Guard: never steal alt+arrows while the composer holds a draft.
 			ed := loadUIBus().Editor()
 			return ed == nil || ed.GetValue() == ""
+		},
+		EditorHasDraft: func() bool {
+			ed := loadUIBus().Editor()
+			return ed != nil && ed.GetValue() != ""
 		},
 		OpenModelPicker:  s.openModelPicker,
 		OpenEditor:       s.openExternalEditorPanel,

@@ -48,7 +48,7 @@ func NewMCPMarketplacePanel(entries []MCPEntry, categories []string, configured 
 		"mcp.up":       {DefaultKeys: []terminal.KeyID{"up", "ctrl+p"}},
 		"mcp.down":     {DefaultKeys: []terminal.KeyID{"down", "ctrl+n"}},
 		"mcp.confirm":  {DefaultKeys: []terminal.KeyID{"enter"}},
-		"mcp.cancel":   {DefaultKeys: []terminal.KeyID{"esc"}},
+		"mcp.cancel":   {DefaultKeys: []terminal.KeyID{"escape"}},
 		"mcp.filter":   {DefaultKeys: []terminal.KeyID{"/"}},
 		"mcp.category": {DefaultKeys: []terminal.KeyID{"tab"}},
 	})
@@ -168,15 +168,21 @@ func (p *MCPMarketplacePanel) handleFilterInput(data string) {
 	if terminal.MatchesKey(data, "backspace") {
 		p.mu.Lock()
 		if len(p.filter) > 0 {
-			p.filter = p.filter[:len(p.filter)-1]
+			p.filter = trimLastPanelRune(p.filter)
 		}
 		p.mu.Unlock()
 		p.refresh()
 		return
 	}
-	if len(data) == 1 && data[0] >= 32 && data[0] < 127 {
+	var added strings.Builder
+	for _, k := range terminal.ParseKeys(data) {
+		if !k.IsRelease() && k.IsPrintable() && k.Rune != 0 {
+			added.WriteRune(k.Rune)
+		}
+	}
+	if added.Len() > 0 {
 		p.mu.Lock()
-		p.filter += data
+		p.filter += added.String()
 		p.mu.Unlock()
 		p.refresh()
 	}

@@ -64,3 +64,37 @@ func TestHotkeyRouterRequiresDoubleQuit(t *testing.T) {
 		t.Fatal("second quit did not stop the app")
 	}
 }
+
+func TestHotkeyRouterDefersEditorKeysWhenDraftPresent(t *testing.T) {
+	draft := true
+	called := ""
+	warnings := 0
+	router := NewHotkeyRouter(HotkeyRouterConfig{
+		PrintSystem:     func(string) { warnings++ },
+		OpenSessionTree: func() { called = "tree" },
+		OpenEditor:      func() { called = "editor" },
+		EditorHasDraft:  func() bool { return draft },
+	})
+	// With draft present, Ctrl+D / Ctrl+E / Ctrl+Y belong to the editor.
+	router.HandleInput("\x04")
+	router.HandleInput("\x05")
+	router.HandleInput("\x19")
+	if called != "" || warnings != 0 {
+		t.Fatalf("hotkeys fired while editor had draft: called=%q warnings=%d", called, warnings)
+	}
+	// When editor is empty, those hotkeys work normally.
+	draft = false
+	router.HandleInput("\x05")
+	if called != "editor" {
+		t.Fatalf("expected Ctrl+E to open external editor when empty, got %q", called)
+	}
+	router.HandleInput("\x19")
+	if called != "tree" {
+		t.Fatalf("expected Ctrl+Y to open session tree when empty, got %q", called)
+	}
+	router.HandleInput("\x04")
+	if warnings != 1 {
+		t.Fatalf("expected Ctrl+D quit warning when empty, got %d", warnings)
+	}
+}
+

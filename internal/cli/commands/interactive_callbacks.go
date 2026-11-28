@@ -49,15 +49,26 @@ func (s *interactiveSession) checkPreEditDiff(ctx context.Context, toolName, fil
 
 	// Show the approval overlay.
 	approved := make(chan bool, 1)
-	s.permissionGate.showApprovalOverlay(
+	deliver := func(ok bool) {
+		select {
+		case approved <- ok:
+		default:
+		}
+	}
+	dismiss := s.permissionGate.showApprovalOverlay(
 		fmt.Sprintf("Approve %s to %s?", toolName, filepath.Base(filePath)),
 		func(choice ApprovalChoice) {
-			approved <- (choice != ChoiceDeny)
+			deliver(choice != ChoiceDeny)
 		},
 		func() {
-			approved <- false
+			deliver(false)
 		},
 	)
+	defer func() {
+		if dismiss != nil {
+			dismiss()
+		}
+	}()
 	select {
 	case ok := <-approved:
 		return ok
@@ -97,31 +108,40 @@ func (s *interactiveSession) wireApprovalOverlay() {
 		host.PushOverlay(overlay)
 		return dismiss
 	}
-	s.permissionGate.showApprovalOverlay = func(prompt string, onChoose func(ApprovalChoice), onCancel func()) {
+	s.permissionGate.showApprovalOverlay = func(prompt string, onChoose func(ApprovalChoice), onCancel func()) func() {
 		host := loadUIBus().Host()
 		if host == nil {
 			onCancel()
-			return
+			return nil
 		}
 		var ov chat.OverlayRef
+		var dismissOnce sync.Once
+		dismiss := func() {
+			dismissOnce.Do(func() {
+				if ov != nil {
+					host.RemoveOverlay(ov)
+				}
+				host.Focus(loadUIBus().Editor())
+			})
+		}
+		var replyOnce sync.Once
 		picker := agentpanels.NewApprovalPicker(prompt,
 			func(choice agentpanels.ApprovalChoice) {
-				onChoose(ApprovalChoice(choice))
-				if ov != nil {
-					host.RemoveOverlay(ov)
-				}
-				host.Focus(loadUIBus().Editor())
+				replyOnce.Do(func() {
+					onChoose(ApprovalChoice(choice))
+					dismiss()
+				})
 			},
 			func() {
-				onCancel()
-				if ov != nil {
-					host.RemoveOverlay(ov)
-				}
-				host.Focus(loadUIBus().Editor())
+				replyOnce.Do(func() {
+					onCancel()
+					dismiss()
+				})
 			},
 		)
 		ov = agentui.NewAnchoredOverlay(picker, 4, 50, 50, 50, 25)
 		host.PushOverlay(ov)
+		return dismiss
 	}
 }
 
@@ -161,10 +181,64 @@ func (s *interactiveSession) wireHandoff() {
 	s.agent.SetHandoffCallback(s.handleHandoff)
 }
 
+func (s *interactiveSession) deliverComposerReply(text string) bool {
+	s.textReplyMu.Lock()
+	ch := s.textReplyCh
+	if ch == nil {
+		s.textReplyMu.Unlock()
+		return false
+	}
+	s.textReplyCh = nil
+	s.textReplyMu.Unlock()
+	select {
+	case ch <- text:
+	default:
+	}
+	return true
+}
+
+func (s *interactiveSession) awaitComposerReply(ctx context.Context) (string, error) {
+	if s.app == nil {
+		return agent.ReadStdinLine(ctx)
+	}
+	ch := make(chan string, 1)
+	s.textReplyMu.Lock()
+	prev := s.textReplyCh
+	s.textReplyCh = ch
+	s.textReplyMu.Unlock()
+	if prev != nil {
+		select {
+		case prev <- "":
+		default:
+		}
+	}
+	defer func() {
+		s.textReplyMu.Lock()
+		if s.textReplyCh == ch {
+			s.textReplyCh = nil
+		}
+		s.textReplyMu.Unlock()
+	}()
+	if host := loadUIBus().Host(); host != nil {
+		if ed := loadUIBus().Editor(); ed != nil {
+			host.Focus(ed)
+		}
+	}
+	select {
+	case reply := <-ch:
+		return reply, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
 func (s *interactiveSession) handleHandoff(ctx context.Context, message string) (string, error) {
 	loadUIBus().PrintSystem("── HANDOFF ──")
 	loadUIBus().PrintSystem(message)
-	return agent.ReadStdinLine(ctx)
+	if s.app != nil {
+		loadUIBus().PrintSystem("(Type your reply in the input box and press Enter)")
+	}
+	return s.awaitComposerReply(ctx)
 }
 
 // wireAskUser routes ask_user tool questions through the TUI: an option
@@ -186,21 +260,26 @@ func (s *interactiveSession) handleAskUser(ctx context.Context, question string,
 	if len(options) > 0 && host != nil {
 		chosen := make(chan string, 1)
 		var ov chat.OverlayRef
+		var dismissOnce sync.Once
+		dismiss := func() {
+			dismissOnce.Do(func() {
+				if ov != nil {
+					host.RemoveOverlay(ov)
+				}
+				host.Focus(loadUIBus().Editor())
+			})
+		}
+		defer dismiss()
+		deliver := func(val string) {
+			select {
+			case chosen <- val:
+			default:
+			}
+			dismiss()
+		}
 		picker := agentpanels.NewAskUserPicker(question, options,
-			func(answer string) {
-				chosen <- answer
-				if ov != nil {
-					host.RemoveOverlay(ov)
-				}
-				host.Focus(loadUIBus().Editor())
-			},
-			func() {
-				chosen <- ""
-				if ov != nil {
-					host.RemoveOverlay(ov)
-				}
-				host.Focus(loadUIBus().Editor())
-			},
+			func(answer string) { deliver(answer) },
+			func() { deliver("") },
 		)
 		ov = agentui.NewAnchoredOverlay(picker, 4, 50, 50, 50, 25)
 		host.PushOverlay(ov)
@@ -216,7 +295,10 @@ func (s *interactiveSession) handleAskUser(ctx context.Context, question string,
 	}
 
 	loadUIBus().PrintSystem("── " + question + " ──")
-	answer, err := agent.ReadStdinLine(ctx)
+	if s.app != nil {
+		loadUIBus().PrintSystem("(Type your answer in the input box and press Enter)")
+	}
+	answer, err := s.awaitComposerReply(ctx)
 	if err != nil {
 		return fallback(err)
 	}

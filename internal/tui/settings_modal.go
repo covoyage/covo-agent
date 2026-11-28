@@ -170,7 +170,7 @@ func isPrintableKey(data string) bool {
 	}
 	// 排除控制字符和特殊键
 	switch data {
-	case "enter", "tab", "esc", "up", "down", "left", "right",
+	case "enter", "tab", "esc", "escape", "up", "down", "left", "right",
 		"backspace", "delete", "home", "end", "pageup", "pagedown",
 		"space", "ctrl+c", "ctrl+q", "ctrl+d":
 		return false

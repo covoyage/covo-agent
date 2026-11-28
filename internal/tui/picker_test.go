@@ -202,6 +202,32 @@ func TestPicker_SetSelected(t *testing.T) {
 	}
 }
 
+func TestPickerCJKBackspaceAndEmptySearchEscapeCloses(t *testing.T) {
+	cancelled := false
+	p := NewPicker(PickerConfig{Title: "Cmd", Searchable: true})
+	p.SetItems([]PickerItem{{Value: "1", Label: "你好世界"}, {Value: "2", Label: "其他"}})
+	p.OnCancel(func() { cancelled = true })
+	p.SetSearching(true)
+
+	// Typing Chinese then Backspace deletes one full rune without invalid UTF-8.
+	p.Update(core.KeyMsg{Data: "你好"})
+	p.Update(core.KeyMsg{Data: "\x7f"})
+	if len(p.Items()) != 1 || p.Items()[0].Value != "1" {
+		t.Fatalf("expected Chinese filter after backspace to match 你好世界, got %+v", p.Items())
+	}
+
+	// First Escape clears non-empty search; second Escape on empty search cancels picker.
+	p.Update(core.KeyMsg{Data: "\x1b"})
+	if cancelled {
+		t.Fatal("Escape with non-empty search should clear query first")
+	}
+	p.SetSearching(true)
+	p.Update(core.KeyMsg{Data: "\x1b"})
+	if !cancelled {
+		t.Fatal("Escape with empty search should close picker directly")
+	}
+}
+
 // Helper: check if rendered string contains visible text (ignoring ANSI)
 func containsVisible(s, substr string) bool {
 	// Strip ANSI codes

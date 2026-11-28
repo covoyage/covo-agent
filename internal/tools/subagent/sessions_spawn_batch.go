@@ -27,12 +27,13 @@ type BatchTask struct {
 
 // BatchResult holds the result of one task in a batch spawn.
 type BatchResult struct {
-	ID       string   `json:"id"`
-	Output   string   `json:"output"`
-	Error    string   `json:"error,omitempty"`
-	Status   string   `json:"status"` // "completed" or "failed"
-	Role     string   `json:"role,omitempty"`
-	Toolsets []string `json:"toolsets,omitempty"`
+	ID         string   `json:"id"`
+	SubagentID string   `json:"subagent_id,omitempty"`
+	Output     string   `json:"output"`
+	Error      string   `json:"error,omitempty"`
+	Status     string   `json:"status"` // "completed" or "failed"
+	Role       string   `json:"role,omitempty"`
+	Toolsets   []string `json:"toolsets,omitempty"`
 }
 
 func BuildSessionsSpawnBatchTool(runner SpawnRunner, subagentRunner *SubagentRunner, parentToolsets func() []string, parentMessages func() []agentcore.Message) *agentcore.Tool {
@@ -254,6 +255,7 @@ func BuildSessionsSpawnBatchTool(runner SpawnRunner, subagentRunner *SubagentRun
 					// Run through SubagentRunner if configured
 					var output string
 					var runErr error
+					var subID string
 					if subagentRunner != nil {
 						spawn := runner
 						if t.Provider != "" {
@@ -269,17 +271,19 @@ func BuildSessionsSpawnBatchTool(runner SpawnRunner, subagentRunner *SubagentRun
 							Orchestrator: orchestrator,
 							Depth:        currentDepth + 1,
 							MaxTurns:     int(maxT),
+							OnStart:      func(id string) { subID = id },
 						})
 					} else {
 						output, runErr = runner(childCtx, taskText, childToolsets, int(maxT))
 					}
 
 					r := BatchResult{
-						ID:       t.ID,
-						Status:   "completed",
-						Output:   output,
-						Role:     t.Role,
-						Toolsets: childToolsets,
+						ID:         t.ID,
+						SubagentID: subID,
+						Status:     "completed",
+						Output:     output,
+						Role:       t.Role,
+						Toolsets:   childToolsets,
 					}
 					if runErr != nil {
 						r.Status = "failed"

@@ -58,6 +58,7 @@ type BrowserToolsExtension struct {
 	downloads       *browserDownloads
 	profileDir      string
 	profileUnlock   func()
+	policy          *BrowserPolicyConfig
 	dialogControlMu sync.Mutex
 	humanPaused     bool
 }
@@ -74,6 +75,7 @@ func NewBrowserToolsExtension(cfg builtin.ExtensionConfig, analyze toolsmedia.Im
 	ext := &BrowserToolsExtension{cfg: cfg, analyze: analyze}
 	if len(options) != 0 {
 		ext.profileDir = options[0].ProfileDir
+		ext.policy = options[0].Policy
 	}
 	return ext
 }
@@ -495,7 +497,11 @@ func (e *BrowserToolsExtension) run(ctx context.Context, args json.RawMessage) (
 		e.reset()
 	}
 	if input.Action == "navigate" && e.driver == nil {
-		if _, err := normalizeBrowserURL(input.URL, e.cfg.Browser.AllowPrivate); err != nil {
+		parsed, err := normalizeBrowserURL(input.URL, e.cfg.Browser.AllowPrivate)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.policy.CheckAccess(parsed); err != nil {
 			return nil, err
 		}
 	}
@@ -665,6 +671,9 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 			if err != nil {
 				return err
 			}
+			if err := e.policy.CheckAccess(parsed); err != nil {
+				return err
+			}
 			action = chromedp.Navigate(parsed)
 		case "snapshot":
 		case "wait":
@@ -679,6 +688,14 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 				return fmt.Errorf("unknown element ref %q; request a fresh snapshot", input.Ref)
 			}
 			if input.Action == "upload" {
+				if e.policy != nil {
+					var pageURL string
+					if locErr := chromedp.Run(runCtx, chromedp.Location(&pageURL)); locErr == nil && pageURL != "" {
+						if err := e.policy.CheckUploads(pageURL); err != nil {
+							return err
+						}
+					}
+				}
 				if e.uploadBytes >= 128<<20 {
 					return fmt.Errorf("session upload staging limit reached (128 MiB)")
 				}
@@ -857,6 +874,9 @@ func (e *BrowserToolsExtension) manageTabs(ctx context.Context, action string, i
 		}
 		parsed, err := normalizeBrowserURL(rawURL, e.cfg.Browser.AllowPrivate)
 		if err != nil {
+			return nil, err
+		}
+		if err := e.policy.CheckAccess(parsed); err != nil {
 			return nil, err
 		}
 		pageCtx, cancel := chromedp.NewContext(e.driver)

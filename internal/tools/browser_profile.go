@@ -11,6 +11,7 @@ import (
 
 type BrowserOptions struct {
 	ProfileDir string
+	Policy     *BrowserPolicyConfig
 }
 
 func prepareBrowserProfile(path string) (string, func(), error) {

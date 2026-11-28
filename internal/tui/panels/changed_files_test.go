@@ -3,6 +3,9 @@ package panels
 import (
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/covoyage/covonaut/tui/core"
 )
 
 func TestBuildFileTreeNestedPathsAndRootFile(t *testing.T) {
@@ -95,3 +98,57 @@ func TestBuildFileTreeNoDuplicateChild(t *testing.T) {
 		t.Fatalf("child path = %s, want src/a.go", roots[0].Children[0].Path)
 	}
 }
+
+func TestPanelsEscapeDismissAndCJKFilterBackspace(t *testing.T) {
+	// ChangedFilesPanel: Esc cancels and empty list never produces negative selected index.
+	cfCancelled := make(chan struct{}, 1)
+	cf := NewChangedFilesPanel(nil, "")
+	cf.SetOnCancel(func() { cfCancelled <- struct{}{} })
+	cf.Update(core.KeyMsg{Data: "\x1b[B"})
+	if cf.selected != 0 {
+		t.Fatalf("empty ChangedFilesPanel selected = %d, want 0", cf.selected)
+	}
+	cf.Update(core.KeyMsg{Data: "\x1b"})
+	select {
+	case <-cfCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("Escape did not cancel ChangedFilesPanel")
+	}
+
+	// SessionTree: Esc cancels and Chinese filter + Backspace stays valid UTF-8.
+	stCancelled := make(chan struct{}, 1)
+	st := NewSessionTree()
+	st.SetOnCancel(func() { stCancelled <- struct{}{} })
+	st.Update(core.KeyMsg{Data: "/"})
+	st.Update(core.KeyMsg{Data: "你好"})
+	st.Update(core.KeyMsg{Data: "\x7f"})
+	if st.filter != "你" {
+		t.Fatalf("SessionTree filter after CJK backspace = %q, want %q", st.filter, "你")
+	}
+	st.Update(core.KeyMsg{Data: "\x1b"}) // exit filter mode
+	st.Update(core.KeyMsg{Data: "\x1b"}) // cancel panel
+	select {
+	case <-stCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("Escape did not cancel SessionTree")
+	}
+
+	// MCPMarketplacePanel: Esc cancels and Chinese filter + Backspace stays valid UTF-8.
+	mcpCancelled := make(chan struct{}, 1)
+	mp := NewMCPMarketplacePanel(nil, nil, nil)
+	mp.SetOnCancel(func() { mcpCancelled <- struct{}{} })
+	mp.Update(core.KeyMsg{Data: "/"})
+	mp.Update(core.KeyMsg{Data: "搜索"})
+	mp.Update(core.KeyMsg{Data: "\x7f"})
+	if mp.filter != "搜" {
+		t.Fatalf("MCPMarketplacePanel filter after CJK backspace = %q, want %q", mp.filter, "搜")
+	}
+	mp.Update(core.KeyMsg{Data: "\x1b"}) // exit filter mode
+	mp.Update(core.KeyMsg{Data: "\x1b"}) // cancel panel
+	select {
+	case <-mcpCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("Escape did not cancel MCPMarketplacePanel")
+	}
+}
+

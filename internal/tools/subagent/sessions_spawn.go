@@ -411,28 +411,38 @@ func BuildSessionsSpawnTool(runner SpawnRunner, subagentRunner *SubagentRunner, 
 					ctx = WithSubagentRole(ctx, params.Role)
 				}
 
+				var subID string
 				output, err := subagentRunner.Run(ctx, spawn, task, childToolsets, SubagentRunOptions{
 					Goal:         params.Task,
 					Orchestrator: orchestrator,
 					Depth:        currentDepth + 1,
 					MaxTurns:     int(params.MaxTurns),
+					OnStart:      func(id string) { subID = id },
 				})
 				if err != nil {
-					return map[string]any{
+					res := map[string]any{
 						"status":   "error",
 						"error":    security.ErrorSummary(err),
 						"task":     params.Task,
 						"toolsets": childToolsets,
 						"role":     params.Role,
-					}, nil
+					}
+					if subID != "" {
+						res["id"] = subID
+					}
+					return res, nil
 				}
-				return applyPersonaWarnings(map[string]any{
+				res := map[string]any{
 					"status":   "completed",
 					"output":   output,
 					"toolsets": childToolsets,
 					"task":     params.Task,
 					"role":     params.Role,
-				}), nil
+				}
+				if subID != "" {
+					res["id"] = subID
+				}
+				return applyPersonaWarnings(res), nil
 			}
 
 			// Fallback: raw SpawnRunner without safety wrapper

@@ -224,7 +224,7 @@ func (s *interactiveSession) buildChatApp(slashSuggestions, atSuggestions []core
 			if s.pasteStore == nil {
 				return input
 			}
-			return s.pasteStore.Expand(input)
+			return s.pasteStore.ExpandAndPrune(input)
 		},
 		OnInterrupt: func() {
 			if s.sideBusy.Load() {

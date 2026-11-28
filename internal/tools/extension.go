@@ -112,6 +112,7 @@ type Extension struct {
 	cyberMode           bool
 	subagentRole        string
 	intakeCancel        context.CancelFunc
+	computerUsePolicy   *ComputerUsePolicy
 }
 
 // ExtensionConfig configures the agent tools extension.
@@ -173,6 +174,8 @@ type ExtensionConfig struct {
 	CyberMode bool
 	// SubagentRole fixes role-aware visibility for this agent instance.
 	SubagentRole string
+	// ComputerUsePolicy optionally restricts desktop apps accessed by computer_use.
+	ComputerUsePolicy *ComputerUsePolicy
 }
 
 // NewExtension creates a new agent tools extension.
@@ -275,6 +278,7 @@ func NewExtension(cfg ExtensionConfig) *Extension {
 		externalAgents:    externalagent.NewRegistry(cfg.WorkDir, os.Getenv("COVO_EXTERNAL_AGENTS")),
 		cyberMode:         cfg.CyberMode,
 		subagentRole:      strings.ToLower(strings.TrimSpace(cfg.SubagentRole)),
+		computerUsePolicy: cfg.ComputerUsePolicy,
 	}
 	if ext.cyberMode && ext.subagentRole == "" {
 		ext.subagentRole = "parent"
@@ -678,7 +682,7 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 		toolsmemory.BuildMemoryDreamStatsTool(e.dreamCycle),
 		toolsworktree.BuildEnterWorktreeTool(e.worktreeMgr),
 		toolsworktree.BuildExitWorktreeTool(e.worktreeMgr),
-		buildComputerUseTool(),
+		buildComputerUseToolWithPolicy(e.computerUsePolicy),
 
 		// Batch 21: hardware (registered below on Linux)
 		toolssubagent.BuildInterruptAgentTool(e.subagentReg),
