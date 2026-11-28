@@ -284,7 +284,47 @@ func (s *interactiveSession) handleUserInterrupt() bool {
 			return false
 		}
 	}
-	return s.interruptCurrentRun()
+	if !s.interruptCurrentRun() {
+		return false
+	}
+	s.userInterrupted.Store(true)
+	return true
+}
+
+func hasUnansweredInterrupt(beforeCount int, after []agentcore.Message) bool {
+	if beforeCount < 0 || beforeCount > len(after) {
+		return false
+	}
+	for _, msg := range after[beforeCount:] {
+		switch msg.Role {
+		case agentcore.RoleTool:
+			return false
+		case agentcore.RoleAssistant:
+			if strings.TrimSpace(msg.Content) != "" || len(msg.ToolCalls) > 0 || len(msg.Blocks) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *interactiveSession) undoUnansweredInterrupt(ag *agentcore.Agent, preRunSnap agentcore.StateSnapshot, rawSubmitted string) bool {
+	if ag == nil || !s.userInterrupted.Swap(false) {
+		return false
+	}
+	if !hasUnansweredInterrupt(len(preRunSnap.Messages), ag.State().Messages()) {
+		return false
+	}
+	ag.State().Restore(preRunSnap)
+	if s.app != nil && rawSubmitted != "" {
+		if ed := s.app.Editor(); ed != nil && strings.TrimSpace(ed.GetValue()) == "" {
+			ed.SetValue(rawSubmitted)
+			if host := s.app.Host(); host != nil {
+				host.RequestRender()
+			}
+		}
+	}
+	return true
 }
 
 func (s *interactiveSession) steerCurrentRun(text string) bool {
@@ -454,6 +494,7 @@ func (s *interactiveSession) submitPromptWithOrigin(ctx context.Context, trimmed
 		}
 	}
 
+	rawSubmitted := trimmed
 	result := agent.PreprocessContextReferences(trimmed, s.workingDir, ctxLen)
 	if len(result.Warnings) > 0 && s.app != nil {
 		for _, w := range result.Warnings {
@@ -475,11 +516,21 @@ func (s *interactiveSession) submitPromptWithOrigin(ctx context.Context, trimmed
 		reportWakeAdmission(admitErr)
 		return
 	}
+	var preRunSnap agentcore.StateSnapshot
+	hasPreRunSnap := false
+	if automaticOrigin == nil && ag != nil {
+		preRunSnap = ag.State().Snapshot()
+		hasPreRunSnap = true
+		s.userInterrupted.Store(false)
+	}
 	launched = true
 	safego.SafeGo(func() {
 		var runErr error
 		returned := false
 		defer func() {
+			if hasPreRunSnap && (errors.Is(runErr, context.Canceled) || agentcore.IsInterrupt(runErr)) {
+				s.undoUnansweredInterrupt(ag, preRunSnap, rawSubmitted)
+			}
 			if historyErr := reservation.ca.CaptureObservedHistory("run_return"); historyErr != nil {
 				log.Printf("record final conversation history: %v", historyErr)
 				runErr = errors.Join(runErr, historyErr)

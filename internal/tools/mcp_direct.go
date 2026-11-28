@@ -77,6 +77,13 @@ func (e *Extension) BeforeTurn(ctx context.Context, arc *agentcore.AgentRunConte
 			}
 		}
 		e.directMCPBindings = chosen
+		activeNames := make(map[string]bool, len(chosen))
+		for name := range chosen {
+			activeNames[name] = true
+		}
+		if e.mcpStore != nil {
+			e.mcpStore.setDirectActive(activeNames)
+		}
 	}()
 	if _, found := core.GetTool("mcp"); !found {
 		e.logger.Warn("MCP direct selections unavailable: MCP transport is not registered")

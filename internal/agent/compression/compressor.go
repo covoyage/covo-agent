@@ -424,7 +424,8 @@ func (e *EnhancedContextEngine) injectRecalledMemory(msgs []agentcore.Message, r
 func extractLastUserInstruction(msgs []agentcore.Message) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == agentcore.RoleUser && msgs[i].Type == agentcore.MessageTypeStandard &&
-			!contextdata.IsSource(msgs[i].Name) {
+			!contextdata.IsSource(msgs[i].Name) &&
+			(msgs[i].Metadata == nil || msgs[i].Metadata["covo_synthetic_reminder"] == nil) {
 			content := msgs[i].Content
 			if input, supported := any(msgs[i]).(interface{ UserInputText() string }); supported {
 				content = input.UserInputText()

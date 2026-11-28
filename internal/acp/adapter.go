@@ -217,6 +217,7 @@ func newCovoAgentInstance(ca *agent.CovoAgent, config *cli.Config) *covoAgentIns
 		if instance.formRequester != nil {
 			candidate.SetQuestionCallback(instance.askForm)
 		}
+		candidate.SetMCPFormElicitationRequester(instance.formRequester)
 		candidate.SetMCPURLElicitationRequester(instance.urlRequester, instance.urlCompleter, instance.urlAbandoner)
 	})
 	return instance

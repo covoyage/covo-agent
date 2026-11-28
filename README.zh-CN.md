@@ -212,7 +212,7 @@ ACP、`gateway start` 和 `mcp serve` 在**合并配置、注册 Provider 或启
 
 可信 MCP server 配置可用 `always_direct_tools: [精确工具名]` 显式选择直显工具，名称为 server 内部工具名，不支持通配符，默认空。每个模型步骤前刷新目录并协调自有直显绑定；最多 **8 个工具、完整 JSON 定义合计 16,000 个 UTF-8 字节**。超限、缺失、冲突或暂不可用的选择会明确诊断，并保留原发现路径，不截断 schema。Lean 可保留这些绑定，但活跃 toolset、角色/名称过滤、Plan 与传输可用性继续生效。
 
-仅本模型步骤实际收到的完整定义算作 schema 审阅。调用仍委托原 MCP 传输，绑定相同连接/目录 revision 与 schema 指纹，保留审批后的复验和原生证据；直显不授予执行权限。目录或本地注册改变/移除后拒绝旧调用，后续步骤重新协调绑定；没有模型步骤 schema 的宿主直接调用须使用原有发现/桥接路径。
+仅本模型步骤实际收到的完整定义算作 schema 审阅。调用仍委托原 MCP 传输，绑定相同连接/目录 revision 与 schema 指纹，保留审批后的复验和原生证据；直显不授予执行权限。`mcp list` 会统计并标注当前生效的直显工具（`direct_count`、`direct_tools`、`direct: true`）与工具注解。目录或本地注册改变/移除后拒绝旧调用，后续步骤重新协调绑定；没有模型步骤 schema 的宿主直接调用须使用原有发现/桥接路径。
 
 MCP Streamable HTTP 在已建立会话收到 `HTTP 404`（含通知流与 elicitation 回复 POST）时视为会话过期：立即中止在途请求且**不自动重放调用**，下次操作在调用方超时内重新握手，并在关闭或握手半途放弃时对 `Mcp-Session-Id` 发送单次 `HTTP DELETE` 释放会话。标准 MCP 工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`、`title`）保留在发现与审计元数据中；仅在自动（`smart`）审批模式下且未命中 `MCPTool(...)` ask/deny 规则或 Plan 模式限制时，`readOnlyHint: true` 优先于 `destructiveHint`/`openWorldHint` 免除交互审批。
 
@@ -500,12 +500,14 @@ ACP 审批请求也提供这些本地修改的标准拟议 `diff`：先检查路
 疑似凭据类询问保守拒绝，不发送表单、不静默取默认值。
 模型/模式/effort 替换保留表单回调；询问不授予工具权限，也不能满足真人检查点。
 
-客户端明确声明 `clientCapabilities.elicitation.url: {}` 后，可接收 MCP 2025-11-25
-发起的 URL `elicitation/create` 及 URL-required 错误（`-32042`）。支持 stdio 和
-HTTP POST SSE：stdio 在每个连接上串行关联工具调用，HTTP 绑定原 POST，
-不会随意选择活动调用。无法关联来源的 GET 请求明确拒绝；GET/POST 流均可接收
-`notifications/elicitation/complete`。MCP 初始化声明 URL 传输能力，但没有交互宿主
-或 ACP 未协商 URL 时明确失败；暂不接通 MCP 发起的表单及其他 MCP 协议版本。
+客户端明确声明 `clientCapabilities.elicitation.url: {}` 或
+`clientCapabilities.elicitation.form: {}` 后，可接收 MCP 2025-11-25 服务端发起的
+`elicitation/create`（`url` 与 `form` 两种模式）及 URL-required 错误（`-32042`）。
+外发 `tools/call` 请求会附带不透明关联字段 `_meta["io.covoyage/callId"]`，服务端回显时
+可在 stdio 或 GET 流中精确关联原调用；HTTP POST SSE 仍绑定原 POST，无法关联或存在歧义
+的请求明确拒绝。GET/POST 流均可接收 `notifications/elicitation/complete`。MCP 初始化
+声明标准 form 与 URL 能力，但没有交互宿主或 ACP 未协商对应模式时明确失败（不静默取默认
+值，也不将凭据降级到表单）；暂不接通其他 MCP 协议版本。
 MCP 服务端取消绑定原反向请求 ID，不会误取消使用相同数字 ID 的客户端请求。
 
 `accept` 仅代表同意导航，**不代表授权完成**。只有原配置 MCP 连接发出的完成通知
@@ -622,7 +624,7 @@ covo-agent 兼容 [Claude Code hooks 协议](https://docs.anthropic.com/en/docs/
 - 每次启动前都会在 Hook 超时预算内重新检查内容 SHA-256、名称和权限。内容变更、文件缺失、符号链接根/条目、特殊文件、读取失败或信任状态不可用均会拒绝启动。同步校验失败会阻止触发操作，且不会触发 fail-open 熔断跳过；异步失败会记录警告但不取消父任务。加载/重载阶段发现的未授权 Hook 会被跳过并记录警告。
 - 每次校验最多接受 64 个声明路径、4,096 个文件/目录条目，以及合计 64 MiB 文件数据。不允许声明整个工作区或文件系统根目录。缓存和生成文件也包含在校验内，建议精确声明脚本与依赖，而非虚拟环境或 Hook 自身会写入的目录。
 
-从未启用 `content_paths` 的工作区/事件/命令保持原有命令授权行为。同步处理器还支持可选的 `on_failure: "continue" | "block"`（Claude/Codex 格式支持 `onFailure`，默认 `"continue"`）：设为 `"block"` 时，执行失败、超时或非法 JSON 输出均按 fail-closed 阻断且不因熔断器跳过，`PostToolUse` 失败时扣留工具结果（含多模态内容块）。同事件多个同步 Hook 按顺序串联执行直至出现阻断并合并非空 `context`。`spawn` 子 Agent 关闭时跳过仅属于根会话的 `SessionEnd` Hook 与会话结束 Curator 流水线。这是可选的启动前完整性检查，不是沙箱或不可变执行快照：未声明的解释器/依赖，以及校验后的并发修改，不在其保证范围内。
+从未启用 `content_paths` 的工作区/事件/命令保持原有命令授权行为。同步处理器还支持可选的 `on_failure: "continue" | "block"`（嵌套格式支持 `onFailure`，默认 `"continue"`）：设为 `"block"` 时，执行失败、超时或非法 JSON 输出均按 fail-closed 阻断且不因熔断器跳过，`PostToolUse` 失败时扣留工具结果（含多模态内容块）。同事件多个同步 Hook 按顺序串联执行直至出现阻断并合并非空 `context`。`spawn` 子 Agent 关闭时跳过仅属于根会话的 `SessionEnd` Hook 与会话结束 Curator 流水线。这是可选的启动前完整性检查，不是沙箱或不可变执行快照：未声明的解释器/依赖，以及校验后的并发修改，不在其保证范围内。
 
 ## 外部代理委托
 

@@ -212,7 +212,7 @@ This is a configuration-source boundary, not a sandbox or authentication of arbi
 
 Each trusted MCP server configuration may opt in with `always_direct_tools: [exact_tool_name]` (server-local names, no wildcards; empty by default). Before each model step the application refreshes the catalog and reconciles owned direct bindings. At most **8 tools and 16,000 UTF-8 bytes of complete JSON definitions** are exposed; oversized, missing, conflicting or unavailable selections are diagnosed and remain on the existing discovery path. Schemas are never truncated. Lean mode may retain these bindings, but active toolsets, role/name filters, Plan and transport availability still apply.
 
-Only the complete definition actually sent in the current model step counts as schema review. Calls delegate through the existing MCP transport with the same captured connection/catalog revision and schema fingerprint, including post-approval revalidation and native evidence; direct visibility grants no execution permission. A removed/changed catalog or local registration rejects stale calls; subsequent steps receive reconciled bindings. Host calls without a model-step schema must use the ordinary discovery/bridge path.
+Only the complete definition actually sent in the current model step counts as schema review. Calls delegate through the existing MCP transport with the same captured connection/catalog revision and schema fingerprint, including post-approval revalidation and native evidence; direct visibility grants no execution permission. `mcp list` counts and labels active `always_direct_tools` alongside deferred tools (`direct_count`, `direct_tools`, `direct: true`) and tool annotations. A removed/changed catalog or local registration rejects stale calls; subsequent steps receive reconciled bindings. Host calls without a model-step schema must use the ordinary discovery/bridge path.
 
 MCP Streamable HTTP clients treat `HTTP 404` on an established session (including notification streams and elicitation reply POSTs) as session expiry: in-flight calls fail promptly without automatic replay, the next operation performs a fresh handshake within the caller's deadline, and abandoned or closed sessions send a single `HTTP DELETE` with `Mcp-Session-Id`. Standard MCP tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, `title`) are preserved in discovery/audit metadata; `readOnlyHint: true` takes precedence over `destructiveHint`/`openWorldHint` only in automatic (`smart`) approval mode when no explicit `MCPTool(...)` ask/deny rule or Plan-mode restriction applies.
 
@@ -538,14 +538,17 @@ silently defaulted. Form callbacks survive
 model/mode/effort replacement and do not grant tool permissions or satisfy
 fresh-human checkpoints.
 
-Clients explicitly declaring `clientCapabilities.elicitation.url: {}` can handle
-MCP 2025-11-25 URL `elicitation/create` requests and URL-required errors (`-32042`).
-The bridge supports stdio and HTTP POST SSE; stdio tool calls are serialized on
-each connection, and HTTP requests are bound to their original POST, not an
-arbitrary active call. Unassociated GET requests are rejected; GET/POST streams
-can deliver `notifications/elicitation/complete`. MCP advertises URL support at
-initialization, but a missing/unnegotiated interactive host fails explicitly.
-Server-originated MCP forms and other MCP protocol versions are not enabled.
+Clients explicitly declaring `clientCapabilities.elicitation.url: {}` or
+`clientCapabilities.elicitation.form: {}` can handle MCP 2025-11-25 server-originated
+`elicitation/create` requests (both `url` and `form` modes) and URL-required errors
+(`-32042`). Outbound `tools/call` requests attach an opaque `_meta["io.covoyage/callId"]`
+correlation token so server requests (including over stdio or GET streams) associate
+with their exact originating call when echoed; HTTP POST SSE requests remain bound to
+their originating POST, and unassociated or ambiguous requests are rejected explicitly.
+GET/POST streams can deliver `notifications/elicitation/complete`. MCP advertises
+standard form and URL elicitation capabilities at initialization, while a missing or
+unnegotiated interactive host fails explicitly (never silently defaulting or falling
+back to form mode for secrets). Other MCP protocol versions are not enabled.
 MCP server cancellation targets its original reverse-request ID, without
 cancelling an unrelated client request with the same numeric ID.
 
@@ -669,7 +672,7 @@ Add covo-agent's `content_paths` extension to a command handler to bind its appr
 - Every launch rechecks SHA-256 content, names and permissions within the hook's timeout budget. Changes, missing files, symlink roots/entries, special files, unreadable content or unavailable trust state prevent launch. A synchronous validation failure blocks the triggering operation and does not trip the fail-open circuit breaker; async failures log a warning without cancelling the parent. Unapproved hooks found during loading/reloading are skipped with a warning.
 - Each check allows at most 64 declared paths, 4,096 total file/directory entries and 64 MiB of file data. Workspace/filesystem roots cannot be declared. All entries, including caches and generated files, are covered: prefer narrow script/dependency paths rather than virtual environments or directories that the hook writes into.
 
-Hooks without `content_paths` retain command-only approval behavior unless that workspace/event/command was previously content-bound. Synchronous handlers also accept `on_failure: "continue" | "block"` (`onFailure` in Claude/Codex shapes, defaulting to `"continue"`): `"block"` fails closed on execution errors, timeouts, or invalid JSON output without tripping open via the circuit breaker, and withholds tool output on `PostToolUse` failures. Multiple synchronous hooks on the same event run in sequence until one blocks, combining non-empty `context` notes. Root-session `SessionEnd` hooks and post-session curator pipelines are skipped when spawned child subagents shut down. This is an opt-in pre-launch integrity check, not a sandbox or an immutable execution snapshot: it does not cover undeclared interpreters/dependencies or prevent concurrent changes after validation.
+Hooks without `content_paths` retain command-only approval behavior unless that workspace/event/command was previously content-bound. Synchronous handlers also accept `on_failure: "continue" | "block"` (`onFailure` in nested hook config formats, defaulting to `"continue"`): `"block"` fails closed on execution errors, timeouts, or invalid JSON output without tripping open via the circuit breaker, and withholds tool output on `PostToolUse` failures. Multiple synchronous hooks on the same event run in sequence until one blocks, combining non-empty `context` notes. Root-session `SessionEnd` hooks and post-session curator pipelines are skipped when spawned child subagents shut down. This is an opt-in pre-launch integrity check, not a sandbox or an immutable execution snapshot: it does not cover undeclared interpreters/dependencies or prevent concurrent changes after validation.
 
 ## External agent delegation
 

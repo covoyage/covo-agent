@@ -15,12 +15,15 @@ import (
 )
 
 type mcpURLCallbacks struct {
-	request  func(context.Context, string, string) (json.RawMessage, error)
-	complete func(context.Context, string) error
-	abandon  func(string)
+	request     func(context.Context, string, string) (json.RawMessage, error)
+	complete    func(context.Context, string) error
+	abandon     func(string)
+	formRequest func(context.Context, string, json.RawMessage) (json.RawMessage, error)
 }
 
 type mcpURLContextKey struct{}
+
+const mcpCallIDMetaKey = "io.covoyage/callId"
 
 type mcpInbound struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -32,16 +35,19 @@ type mcpInbound struct {
 func (m mcpInbound) hasID() bool { return len(m.ID) != 0 }
 
 type mcpURLRequest struct {
-	Mode    string `json:"mode"`
-	Message string `json:"message"`
-	URL     string `json:"url"`
-	ID      string `json:"elicitationId"`
+	Mode            string          `json:"mode"`
+	Message         string          `json:"message"`
+	URL             string          `json:"url"`
+	ID              string          `json:"elicitationId"`
+	RequestedSchema json.RawMessage `json:"requestedSchema"`
+	Meta            map[string]any  `json:"_meta"`
 }
 
 type mcpURLCall struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	callbacks mcpURLCallbacks
+	token     string
 }
 
 type mcpURLFlow struct {
@@ -53,6 +59,7 @@ type mcpURLFlow struct {
 type mcpURLRouter struct {
 	mu                 sync.Mutex
 	calls              map[int64]*mcpURLCall
+	byToken            map[string]*mcpURLCall
 	flows              map[string]*mcpURLFlow
 	closed             bool
 	gate               chan struct{}
@@ -61,27 +68,56 @@ type mcpURLRouter struct {
 }
 
 func mcpURLCapabilities() map[string]any {
-	// Transport support is available before ACP session construction. An
-	// unavailable interactive host produces an explicit error, never a form fallback.
-	return map[string]any{"elicitation": map[string]any{"url": map[string]any{}}}
+	// Transport support for both standard modes is available before ACP session
+	// construction. An unavailable interactive host produces an explicit error,
+	// never a silent default or form fallback for secrets.
+	return map[string]any{"elicitation": map[string]any{"form": map[string]any{}, "url": map[string]any{}}}
 }
 
 func (r *mcpURLRouter) begin(ctx context.Context, id int64) (*mcpURLCall, func()) {
 	callbacks, _ := ctx.Value(mcpURLContextKey{}).(mcpURLCallbacks)
 	ctx, cancel := context.WithCancel(ctx)
-	call := &mcpURLCall{ctx: ctx, cancel: cancel, callbacks: callbacks}
+	token := fmt.Sprintf("mcp-call-%d", id)
+	call := &mcpURLCall{ctx: ctx, cancel: cancel, callbacks: callbacks, token: token}
 	r.mu.Lock()
 	if r.calls == nil {
 		r.calls = make(map[int64]*mcpURLCall)
 	}
+	if r.byToken == nil {
+		r.byToken = make(map[string]*mcpURLCall)
+	}
 	r.calls[id] = call
+	r.byToken[token] = call
 	r.mu.Unlock()
 	return call, func() {
 		cancel()
 		r.mu.Lock()
 		delete(r.calls, id)
+		delete(r.byToken, token)
 		r.mu.Unlock()
 	}
+}
+
+func (r *mcpURLRouter) callForMeta(params json.RawMessage) *mcpURLCall {
+	if len(params) == 0 {
+		return nil
+	}
+	var envelope struct {
+		Meta map[string]any `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &envelope); err != nil || envelope.Meta == nil {
+		return nil
+	}
+	token, _ := envelope.Meta[mcpCallIDMetaKey].(string)
+	if token == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	return r.byToken[token]
 }
 
 func (r *mcpURLRouter) soleCall() *mcpURLCall {
@@ -288,6 +324,59 @@ func (r *mcpURLRouter) bindServerCall(message mcpInbound, origin *mcpURLCall) (*
 	}
 }
 
+func (r *mcpURLRouter) requestForm(call *mcpURLCall, request mcpURLRequest) (json.RawMessage, *rpcError) {
+	if call == nil || call.ctx.Err() != nil {
+		return nil, &rpcError{Code: -32602, Message: "Form elicitation requires an active originating tool call"}
+	}
+	if request.Message == "" || len(bytes.TrimSpace(request.RequestedSchema)) == 0 {
+		return nil, &rpcError{Code: -32602, Message: "Form elicitation requires message and requestedSchema"}
+	}
+	r.mu.Lock()
+	unavailable := r.closed || r.unsupportedVersion
+	r.mu.Unlock()
+	if unavailable {
+		return nil, &rpcError{Code: -32602, Message: "Form elicitation is unsupported on this MCP connection"}
+	}
+	if call.callbacks.formRequest == nil {
+		return nil, &rpcError{Code: -32000, Message: "Form elicitation is unavailable in this host"}
+	}
+	raw, err := call.callbacks.formRequest(call.ctx, request.Message, request.RequestedSchema)
+	if err != nil {
+		return nil, &rpcError{Code: -32000, Message: "Form elicitation failed or is unavailable"}
+	}
+	if call.ctx.Err() != nil {
+		return nil, &rpcError{Code: -32000, Message: "Form elicitation was cancelled"}
+	}
+	var result struct {
+		Action  string          `json:"action"`
+		Content json.RawMessage `json:"content,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, &rpcError{Code: -32000, Message: "Invalid form elicitation host response"}
+	}
+	switch result.Action {
+	case "accept":
+		resp := map[string]any{"action": "accept"}
+		trimmed := bytes.TrimSpace(result.Content)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			resp["content"] = json.RawMessage(trimmed)
+		}
+		encoded, marshalErr := json.Marshal(resp)
+		if marshalErr != nil {
+			return nil, &rpcError{Code: -32603, Message: "Cannot encode form elicitation response"}
+		}
+		return encoded, nil
+	case "decline", "cancel":
+		encoded, marshalErr := json.Marshal(map[string]string{"action": result.Action})
+		if marshalErr != nil {
+			return nil, &rpcError{Code: -32603, Message: "Cannot encode form elicitation response"}
+		}
+		return encoded, nil
+	default:
+		return nil, &rpcError{Code: -32000, Message: "Invalid form elicitation action"}
+	}
+}
+
 func (r *mcpURLRouter) inbound(message mcpInbound, call *mcpURLCall) ([]byte, error) {
 	var result json.RawMessage
 	protocolError := &rpcError{Code: -32601, Message: "Method not found"}
@@ -296,9 +385,20 @@ func (r *mcpURLRouter) inbound(message mcpInbound, call *mcpURLCall) ([]byte, er
 	} else if message.Method == "elicitation/create" {
 		var request mcpURLRequest
 		if err := json.Unmarshal(message.Params, &request); err != nil {
-			protocolError = &rpcError{Code: -32602, Message: "Invalid URL elicitation parameters"}
+			protocolError = &rpcError{Code: -32602, Message: "Invalid elicitation parameters"}
 		} else {
-			result, protocolError = r.request(call, request)
+			mode := request.Mode
+			if mode == "" && len(bytes.TrimSpace(request.RequestedSchema)) > 0 {
+				mode = "form"
+			}
+			switch mode {
+			case "url":
+				result, protocolError = r.request(call, request)
+			case "form":
+				result, protocolError = r.requestForm(call, request)
+			default:
+				protocolError = &rpcError{Code: -32602, Message: "Unsupported elicitation mode"}
+			}
 		}
 	}
 	return json.Marshal(struct {

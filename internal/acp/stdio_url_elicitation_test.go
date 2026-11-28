@@ -40,8 +40,8 @@ func TestStandardACPURLMCPActualProcess(t *testing.T) {
 			}
 			decodeInterop(t, request.Params, &params)
 			if !bytes.Contains(params.Capabilities["elicitation"], []byte(`"url":{}`)) ||
-				bytes.Contains(params.Capabilities["elicitation"], []byte(`"form"`)) {
-				t.Error("MCP initialization did not advertise actual URL-only bridge")
+				!bytes.Contains(params.Capabilities["elicitation"], []byte(`"form":{}`)) {
+				t.Error("MCP initialization did not advertise standard form + url elicitation bridge")
 			}
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}`, request.ID)
 		case "notifications/initialized", "notifications/cancelled":

@@ -416,3 +416,55 @@ func TestMCPURLConnectionCannotPublishAfterOwnerClosure(t *testing.T) {
 		t.Fatalf("closed agent acquired a new MCP/URL connection: %v", err)
 	}
 }
+
+func TestMCPFormElicitationForwardingAndMetaCallAssociation(t *testing.T) {
+	var router mcpURLRouter
+	ctxA := context.WithValue(t.Context(), mcpURLContextKey{}, mcpURLCallbacks{
+		formRequest: func(_ context.Context, message string, schema json.RawMessage) (json.RawMessage, error) {
+			if message != "Select environment" || !strings.Contains(string(schema), `"env"`) {
+				t.Errorf("unexpected form args: %q %s", message, schema)
+			}
+			return json.RawMessage(`{"action":"accept","content":{"env":"staging"}}`), nil
+		},
+	})
+	ctxB := context.WithValue(t.Context(), mcpURLContextKey{}, mcpURLCallbacks{
+		formRequest: func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+			return json.RawMessage(`{"action":"decline","content":{"ignored":true}}`), nil
+		},
+	})
+	callA, endA := router.begin(ctxA, 10)
+	defer endA()
+	callB, endB := router.begin(ctxB, 20)
+	defer endB()
+
+	// Two calls in flight: without _meta, soleCall is nil (ambiguous); with _meta, exact call matches!
+	if router.soleCall() != nil {
+		t.Fatal("ambiguous soleCall returned a call")
+	}
+	paramsA := fmt.Sprintf(`{"mode":"form","message":"Select environment","requestedSchema":{"type":"object","properties":{"env":{"type":"string","enum":["staging","prod"]}}},"_meta":{%q:%q}}`, mcpCallIDMetaKey, callA.token)
+	matchedA := router.callForMeta(json.RawMessage(paramsA))
+	if matchedA != callA {
+		t.Fatalf("_meta did not associate to callA: got %v", matchedA)
+	}
+	rawA, err := router.inbound(mcpInbound{JSONRPC: "2.0", ID: json.RawMessage(`"form-1"`), Method: "elicitation/create", Params: json.RawMessage(paramsA)}, matchedA)
+	if err != nil || !strings.Contains(string(rawA), `"action":"accept"`) || !strings.Contains(string(rawA), `"env":"staging"`) {
+		t.Fatalf("unexpected form accept reply: %s err=%v", rawA, err)
+	}
+
+	// Omitted mode with requestedSchema defaults to form in MCP 2025-11-25; decline strips content.
+	paramsB := fmt.Sprintf(`{"message":"Confirm","requestedSchema":{"type":"object","properties":{}},"_meta":{%q:%q}}`, mcpCallIDMetaKey, callB.token)
+	matchedB := router.callForMeta(json.RawMessage(paramsB))
+	rawB, err := router.inbound(mcpInbound{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "elicitation/create", Params: json.RawMessage(paramsB)}, matchedB)
+	if err != nil || !strings.Contains(string(rawB), `"action":"decline"`) || strings.Contains(string(rawB), "ignored") {
+		t.Fatalf("unexpected form decline reply: %s err=%v", rawB, err)
+	}
+
+	// Unavailable host callback returns explicit JSON-RPC error, never silent accept.
+	callNoHost, endNoHost := router.begin(t.Context(), 30)
+	defer endNoHost()
+	rawErr, err := router.inbound(mcpInbound{JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: "elicitation/create",
+		Params: json.RawMessage(`{"mode":"form","message":"Confirm","requestedSchema":{"type":"object","properties":{}}}`)}, callNoHost)
+	if err != nil || !strings.Contains(string(rawErr), `"code":-32000`) || strings.Contains(string(rawErr), `"result"`) {
+		t.Fatalf("unavailable form host did not fail explicitly: %s err=%v", rawErr, err)
+	}
+}

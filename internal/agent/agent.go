@@ -95,6 +95,8 @@ type CovoAgent struct {
 	skillUsage               *evolution.SkillUsageTracker
 	loadedSkills             []skill.Skill
 	skillDiags               []skill.Diagnostic
+	liveSkills               *liveSkillCache
+	skillCatalogMu           sync.RWMutex
 	workshopStore            *evolution.WorkshopStore
 	curator                  *evolution.Curator
 	curatorCancel            context.CancelFunc
@@ -145,6 +147,9 @@ type CovoAgent struct {
 	workspaceOnly            bool // when true, file tools restricted to workspace directory
 	extraWorkspaceRoots      []string
 	trustedSkillRoots        []string
+	skillDeniedPathsOnce     sync.Once
+	skillDeniedPaths         map[string]string
+	resolvedTrustedSkills    []string
 	auxClient                *AuxiliaryClient
 	compressionSwitch        *compression.CompressionProviderSwitch
 	doomloopDetector         *doomloop.Detector
@@ -499,6 +504,7 @@ func restrictChildToolsets(requested, allowed []string) ([]string, error) {
 }
 
 func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
+	cfg.ThinkingCfg = agentcore.CloneThinkingConfig(cfg.ThinkingCfg)
 	if !toolbinding.Supported() {
 		return nil, toolbinding.ErrUnsupportedSDK
 	}
@@ -746,6 +752,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				ToolNameFilter:      cfg.ToolNameFilter,
 				ToolProfile:         cfg.ToolProfile,
 				ApprovalCfg:         cfg.ApprovalCfg,
+				ThinkingCfg:         agentcore.CloneThinkingConfig(cfg.ThinkingCfg),
 				SkillDisabled:       append([]string(nil), cfg.SkillDisabled...),
 				SkillExtraDirs:      append([]string(nil), cfg.SkillExtraDirs...),
 				GitWorktree:         childWorktree,
@@ -1480,19 +1487,24 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 		ca.skillMgr.SetExtraRoots(skillPaths)
 		ca.skillMgr.SetReadCheck(ca.checkSkillRead)
 	}
-	loadedSkills, skillDiags, _ := skill.Load(skillPaths...)
+	ca.liveSkills = newLiveSkillCache(skillPaths, cfg.SkillDisabled, runtime.GOOS, ca.checkSkillRead)
+	rawSkills, loadedSkills, skillDiags := ca.liveSkills.Refresh()
 	for _, d := range skillDiags {
 		logger.Info("skill diagnostic", "path", d.Path, "message", d.Message)
 	}
-	ca.loadedSkills = loadedSkills
+	ca.skillCatalogMu.Lock()
+	ca.loadedSkills = rawSkills
 	ca.skillDiags = skillDiags
-	loadedSkills = filterLoadedSkillsWithPolicy(loadedSkills, cfg.SkillDisabled, runtime.GOOS, ca.checkSkillRead)
+	ca.skillCatalogMu.Unlock()
 
 	skillExt := agentcore.NewSkillExtension(loadedSkills, nil)
 	if guarded, ok := any(skillExt).(interface{ SetReadCheck(func(skill.Skill) error) }); ok {
 		guarded.SetReadCheck(func(item skill.Skill) error {
 			return ca.checkSkillRead(item.FilePath)
 		})
+	}
+	if live, ok := any(skillExt).(interface{ SetRefresher(func() []skill.Skill) }); ok {
+		live.SetRefresher(ca.refreshLiveSkills)
 	}
 
 	evolutionExt := evolution.NewEvolutionExtension(ca.memory, ca.skillMgr, ca.bundleMgr, ca.skillUsage, func() string { return ca.sessionMgr.CurrentID() })

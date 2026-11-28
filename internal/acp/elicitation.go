@@ -6,11 +6,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
 	agenttools "github.com/covoyage/covo-agent/internal/tools"
 )
+
+var credentialChoicePattern = regexp.MustCompile(`(?i)password|passphrase|secret|token|api[_ -]?key|credential|private[_ -]?key|recovery[_ -]?code|payment|credit[_ -]?card|\x{5bc6}\x{7801}|\x{53e3}\x{4ee4}|\x{5bc6}\x{94a5}|\x{4ee4}\x{724c}|\x{51ed}\x{8bc1}|\x{9a8c}\x{8bc1}\x{7801}|\x{652f}\x{4ed8}`)
+
+func questionMentionsCredential(question agenttools.Question) bool {
+	if credentialChoicePattern.MatchString(question.Header + " " + question.Text) {
+		return true
+	}
+	for _, option := range question.Options {
+		if credentialChoicePattern.MatchString(option.Label + " " + option.Description) {
+			return true
+		}
+	}
+	return false
+}
 
 func (a *covoAgentInstance) SetURLElicitationRequester(
 	request func(context.Context, string, string) (json.RawMessage, error),
@@ -27,11 +42,13 @@ func (a *covoAgentInstance) SetFormElicitationRequester(requester func(context.C
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.formRequester = requester
+	current := a.runtime.Current()
 	if requester == nil {
-		a.runtime.Current().SetQuestionCallback(nil)
+		current.SetQuestionCallback(nil)
 	} else {
-		a.runtime.Current().SetQuestionCallback(a.askForm)
+		current.SetQuestionCallback(a.askForm)
 	}
+	current.SetMCPFormElicitationRequester(requester)
 }
 
 func (a *covoAgentInstance) askForm(ctx context.Context, question agenttools.Question) (agenttools.QuestionAnswer, error) {
@@ -69,6 +86,7 @@ func (a *covoAgentInstance) askForm(ctx context.Context, question agenttools.Que
 			response["oneOf"] = options
 		}
 		custom := map[string]any{"type": "string", "title": title + " (other)", "description": "Type your own answer"}
+		allowCustom := !questionMentionsCredential(question)
 		if question.Default != "" {
 			if slices.Contains(choices, question.Default) {
 				if question.MultiSelect {
@@ -76,11 +94,13 @@ func (a *covoAgentInstance) askForm(ctx context.Context, question agenttools.Que
 				} else {
 					response["default"] = question.Default
 				}
-			} else {
+			} else if allowCustom {
 				custom["default"] = question.Default
 			}
 		}
-		properties["response_custom"] = custom
+		if allowCustom {
+			properties["response_custom"] = custom
+		}
 	}
 	properties["response"] = response
 	schema, err := json.Marshal(map[string]any{"type": "object", "properties": properties})

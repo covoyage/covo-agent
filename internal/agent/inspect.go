@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/covoyage/covonaut/agentcore"
+	"github.com/covoyage/covonaut/skill"
 )
 
 // ToolInspect is a read-only view of tools the current session can call.
@@ -80,11 +81,32 @@ func (ca *CovoAgent) InspectTools() ToolInspect {
 	return out
 }
 
+func (ca *CovoAgent) refreshLiveSkills() []skill.Skill {
+	if ca.liveSkills == nil {
+		ca.skillCatalogMu.RLock()
+		defer ca.skillCatalogMu.RUnlock()
+		return append([]skill.Skill(nil), ca.loadedSkills...)
+	}
+	raw, filtered, diags := ca.liveSkills.Refresh()
+	ca.skillCatalogMu.Lock()
+	ca.loadedSkills = raw
+	ca.skillDiags = diags
+	ca.skillCatalogMu.Unlock()
+	return filtered
+}
+
 // InspectSkills returns loaded skills plus gating/collision reasons.
 func (ca *CovoAgent) InspectSkills() []SkillCatalogEntry {
-	entries := inspectSkillCatalogWithPolicy(ca.loadedSkills, ca.baseCfg.SkillDisabled, runtime.GOOS, ca.workDir, ca.checkSkillRead)
+	if ca.liveSkills != nil {
+		ca.refreshLiveSkills()
+	}
+	ca.skillCatalogMu.RLock()
+	loaded := append([]skill.Skill(nil), ca.loadedSkills...)
+	diags := append([]skill.Diagnostic(nil), ca.skillDiags...)
+	ca.skillCatalogMu.RUnlock()
+	entries := inspectSkillCatalogWithPolicy(loaded, ca.baseCfg.SkillDisabled, runtime.GOOS, ca.workDir, ca.checkSkillRead)
 	collided := map[string]string{}
-	for _, d := range ca.skillDiags {
+	for _, d := range diags {
 		if !strings.Contains(d.Message, "collides") {
 			continue
 		}

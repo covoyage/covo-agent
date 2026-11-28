@@ -169,3 +169,46 @@ func TestMCPDirectReconciliationDoesNotReplaceLocalTools(t *testing.T) {
 		t.Fatal("direct selection stole a registered local name")
 	}
 }
+
+func TestMCPListCountsAndMarksAlwaysDirectTools(t *testing.T) {
+	extension, _, _ := directMCPFixture(t, []mcpToolDef{catalogTool("query"), catalogTool("write")})
+	extension.setDirectMCPSelections(map[string]MCPConfig{"server": {AlwaysDirectTools: []string{"query"}}})
+	core := agentcore.New(agentcore.Config{Tools: []*agentcore.Tool{buildMCPTool(extension.mcpStore)}})
+	defer core.Close()
+	if err := extension.BeforeTurn(context.Background(), &agentcore.AgentRunContext{Agent: core}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := handleList(extension.mcpStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"direct_count":1`) ||
+		!strings.Contains(string(encoded), `"direct_tools":["mcp__server__query"]`) ||
+		!strings.Contains(string(encoded), `"direct":true`) {
+		t.Fatalf("mcp list did not count or mark always-direct tools: %s", encoded)
+	}
+}
+
+func TestMCPStderrWriterLogsRedactedDebugAndRetainsTail(t *testing.T) {
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := newMCPStderrWriter("docs", logger)
+	_, _ = w.Write([]byte("booting server\n   \nAuthorization: Bearer super-secret-token-12345\nready"))
+	tail := w.Tail()
+
+	logged := buf.String()
+	if !strings.Contains(logged, `msg="mcp server stderr"`) || !strings.Contains(logged, "server=docs") || !strings.Contains(logged, "booting server") || !strings.Contains(logged, "ready") {
+		t.Fatalf("expected debug stderr logs, got: %s", logged)
+	}
+	if strings.Contains(logged, "super-secret-token-12345") || strings.Contains(tail, "super-secret-token-12345") {
+		t.Fatalf("stderr output leaked secret: log=%s tail=%s", logged, tail)
+	}
+	if !strings.Contains(tail, "booting server") || !strings.Contains(tail, "ready") {
+		t.Fatalf("expected stderr tail lines, got: %q", tail)
+	}
+}
+

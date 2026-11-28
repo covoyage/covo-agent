@@ -118,3 +118,25 @@ func TestACPFormCustomAnswerOverridesSingleSelection(t *testing.T) {
 		t.Fatalf("free-form answer was discarded: %+v %v", answer, err)
 	}
 }
+
+func TestACPFormCredentialWordedSelectOmitsCustomInput(t *testing.T) {
+	var seenSchema map[string]any
+	instance := &covoAgentInstance{formRequester: func(_ context.Context, _ string, schema json.RawMessage) (json.RawMessage, error) {
+		if err := json.Unmarshal(schema, &seenSchema); err != nil {
+			t.Fatal(err)
+		}
+		return json.RawMessage(`{"action":"accept","content":{"response":"JWT Token"}}`), nil
+	}}
+	answer, err := instance.askForm(t.Context(), agenttools.Question{
+		Text:    "Which token format should we use?",
+		Options: []planning.ClarifyOption{{Label: "JWT Token"}, {Label: "OAuth"}},
+	})
+	if err != nil || answer.Text != "JWT Token" {
+		t.Fatalf("credential-worded closed select failed: %+v %v", answer, err)
+	}
+	props, _ := seenSchema["properties"].(map[string]any)
+	if _, hasCustom := props["response_custom"]; hasCustom {
+		t.Fatalf("credential-worded select must omit free-text response_custom: %#v", props)
+	}
+}
+

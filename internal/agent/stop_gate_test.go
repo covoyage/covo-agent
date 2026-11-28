@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/covoyage/covo-agent/internal/kanban"
+	agenttools "github.com/covoyage/covo-agent/internal/tools"
 	toolsplanning "github.com/covoyage/covo-agent/internal/tools/planning"
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -161,3 +162,26 @@ func TestBuildKanbanReentry(t *testing.T) {
 		t.Errorf("should include counter even with no tasks, got: %q", empty)
 	}
 }
+
+func TestCarriedStateForCompactionIncludesActiveSubagents(t *testing.T) {
+	dir := t.TempDir()
+	ext := agenttools.NewExtension(agenttools.ExtensionConfig{WorkDir: dir, HomeDir: dir})
+	reg := ext.SubagentRegistry()
+	runningID := reg.Start("investigate flaky cache test", 1)
+	completedID := reg.Start("audit sqlite indexes", 1)
+	reg.Complete(completedID, false)
+
+	ca := &CovoAgent{agentTools: ext}
+
+	carried := ca.carriedStateForCompaction()
+	if !strings.Contains(carried, "Subagent runs:") {
+		t.Fatalf("expected subagent runs section in carried state, got: %q", carried)
+	}
+	if !strings.Contains(carried, "[running] "+runningID+": investigate flaky cache test") {
+		t.Fatalf("missing running subagent in carried state: %q", carried)
+	}
+	if !strings.Contains(carried, "[completed] "+completedID+": audit sqlite indexes") {
+		t.Fatalf("missing completed subagent in carried state: %q", carried)
+	}
+}
+

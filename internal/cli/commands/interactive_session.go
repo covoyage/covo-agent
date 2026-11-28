@@ -73,13 +73,14 @@ type interactiveSession struct {
 	slashContext   *slashcmd.ContextBuilder
 	changedFiles   *ChangedFilesTracker
 
-	busy          atomic.Bool
-	sideBusy      atomic.Bool
-	cancelRun     atomic.Pointer[context.CancelFunc]
-	cancelSide    atomic.Pointer[context.CancelFunc]
-	pendingImages sync.Map
-	lastSteeredAt atomic.Int64
-	turnMu        sync.Mutex
+	busy            atomic.Bool
+	sideBusy        atomic.Bool
+	cancelRun       atomic.Pointer[context.CancelFunc]
+	cancelSide      atomic.Pointer[context.CancelFunc]
+	pendingImages   sync.Map
+	lastSteeredAt   atomic.Int64
+	userInterrupted atomic.Bool
+	turnMu          sync.Mutex
 	turnActive    *turnReservation
 	wakeScope     string
 	wakeOwner     toolssubagent.SpawnOrigin

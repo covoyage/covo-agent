@@ -87,6 +87,12 @@ func (ca *CovoAgent) SetMCPURLElicitationRequester(
 	ca.agentTools.SetMCPURLElicitationRequester(request, complete, abandon)
 }
 
+func (ca *CovoAgent) SetMCPFormElicitationRequester(
+	request func(context.Context, string, json.RawMessage) (json.RawMessage, error),
+) {
+	ca.agentTools.SetMCPFormElicitationRequester(request)
+}
+
 func (ca *CovoAgent) Config() agentcore.Config {
 	return ca.cfg
 }

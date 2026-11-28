@@ -90,18 +90,41 @@ func skillLoadPathsForWorkspace(covoSkillsDir, workDir string, extraWorkspaceRoo
 	return paths
 }
 
-func inResolvedSkillRoots(physical string, roots []string) bool {
-	for _, root := range roots {
-		if strings.TrimSpace(root) == "" {
-			continue
+func (ca *CovoAgent) initSkillReadCache() {
+	ca.skillDeniedPathsOnce.Do(func() {
+		denied := make(map[string]string)
+		if ca.homeDir != "" {
+			for k, v := range safety.BuildDeniedPaths(ca.homeDir) {
+				denied[k] = v
+			}
 		}
-		absRoot, err := filepath.Abs(root)
-		if err != nil {
-			continue
+		if osHome, err := os.UserHomeDir(); err == nil && osHome != "" && osHome != ca.homeDir {
+			for k, v := range safety.BuildDeniedPaths(osHome) {
+				denied[k] = v
+			}
 		}
-		if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-			absRoot = resolved
+		ca.skillDeniedPaths = denied
+
+		resolved := make([]string, 0, len(ca.trustedSkillRoots))
+		for _, root := range ca.trustedSkillRoots {
+			if strings.TrimSpace(root) == "" {
+				continue
+			}
+			absRoot, err := filepath.Abs(root)
+			if err != nil {
+				continue
+			}
+			if r, err := filepath.EvalSymlinks(absRoot); err == nil {
+				absRoot = r
+			}
+			resolved = append(resolved, absRoot)
 		}
+		ca.resolvedTrustedSkills = resolved
+	})
+}
+
+func inPreResolvedRoots(physical string, resolvedRoots []string) bool {
+	for _, absRoot := range resolvedRoots {
 		if physical == absRoot || strings.HasPrefix(physical, absRoot+string(filepath.Separator)) {
 			return true
 		}
@@ -121,15 +144,9 @@ func (ca *CovoAgent) checkSkillRead(path string) error {
 	if err != nil {
 		return err
 	}
-	if ca.homeDir != "" {
-		if display, denied := safety.BuildDeniedPaths(ca.homeDir)[physical]; denied {
-			return fmt.Errorf("skill read blocked: %q maps to protected path %q", path, display)
-		}
-	}
-	if osHome, err := os.UserHomeDir(); err == nil && osHome != "" && osHome != ca.homeDir {
-		if display, denied := safety.BuildDeniedPaths(osHome)[physical]; denied {
-			return fmt.Errorf("skill read blocked: %q maps to protected path %q", path, display)
-		}
+	ca.initSkillReadCache()
+	if display, denied := ca.skillDeniedPaths[physical]; denied {
+		return fmt.Errorf("skill read blocked: %q maps to protected path %q", path, display)
 	}
 
 	if system := ca.approvalSystem; system != nil {
@@ -165,7 +182,7 @@ func (ca *CovoAgent) checkSkillRead(path string) error {
 		}
 	}
 
-	if !inResolvedSkillRoots(physical, ca.trustedSkillRoots) {
+	if !inPreResolvedRoots(physical, ca.resolvedTrustedSkills) {
 		if err := ca.CheckReadSafe(abs); err != nil {
 			return fmt.Errorf("skill read blocked: %w", err)
 		}

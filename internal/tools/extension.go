@@ -1039,7 +1039,17 @@ func (e *Extension) SetMCPURLElicitationRequester(
 ) {
 	e.mcpStore.mu.Lock()
 	defer e.mcpStore.mu.Unlock()
-	e.mcpStore.urlCallbacks = mcpURLCallbacks{request: request, complete: complete, abandon: abandon}
+	e.mcpStore.urlCallbacks.request = request
+	e.mcpStore.urlCallbacks.complete = complete
+	e.mcpStore.urlCallbacks.abandon = abandon
+}
+
+func (e *Extension) SetMCPFormElicitationRequester(
+	request func(context.Context, string, json.RawMessage) (json.RawMessage, error),
+) {
+	e.mcpStore.mu.Lock()
+	defer e.mcpStore.mu.Unlock()
+	e.mcpStore.urlCallbacks.formRequest = request
 }
 
 func (e *Extension) CloseMCPConnections() {

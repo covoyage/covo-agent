@@ -131,8 +131,9 @@ func (c *httpClient) startNotifications(connectCtx context.Context) error {
 						c.observeNotification(message.Method)
 						c.urlRouter().observe(message.Method, message.Params)
 					} else if message.Method != "" {
-						// A GET stream provides no originating request association.
-						c.respondToServer(message, nil)
+						// A GET stream has no implicit POST owner; associate only
+						// when the server explicitly echoes our call correlation _meta.
+						c.respondToServer(message, c.urlRouter().callForMeta(message.Params))
 					}
 
 					return false, nil

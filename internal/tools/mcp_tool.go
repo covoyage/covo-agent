@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,7 +30,20 @@ type MCPStore struct {
 	mu           sync.Mutex
 	servers      map[string]*mcpServer
 	urlCallbacks mcpURLCallbacks
+	directActive map[string]bool
 	closed       bool
+}
+
+func (s *MCPStore) setDirectActive(names map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := make(map[string]bool, len(names))
+	for name, active := range names {
+		if active {
+			copied[name] = true
+		}
+	}
+	s.directActive = copied
 }
 
 type mcpDiscoveryGuardKey struct{}
@@ -80,7 +94,7 @@ func (s *MCPStore) AutoConnect(ctx context.Context, name, command string, args [
 	var client mcpClient
 	var err error
 
-	client, err = newStdioClient(connectCtx, command, args, env)
+	client, err = newStdioClient(connectCtx, name, command, args, env)
 	if err != nil {
 		return 0, fmt.Errorf("stdio connect: %w", err)
 	}
@@ -332,6 +346,7 @@ type stdioClient struct {
 	cmd              *exec.Cmd
 	stdin            io.WriteCloser
 	scanner          *bufio.Scanner
+	stderr           *mcpStderrWriter
 	mu               sync.Mutex
 	writeMu          sync.Mutex
 	pending          map[int64]chan<- rpcResponse
@@ -340,6 +355,89 @@ type stdioClient struct {
 	closed           bool
 	toolListRevision atomic.Uint64
 	urls             mcpURLRouter
+}
+
+const (
+	mcpStderrMaxLineBytes = 4096
+	mcpStderrTailLines    = 5
+	mcpStderrTailMaxChars = 512
+)
+
+// mcpStderrWriter forwards local stdio MCP server stderr lines to debug logs
+// after redaction and keeps a small tail ring for startup diagnostics.
+type mcpStderrWriter struct {
+	mu     sync.Mutex
+	server string
+	logger *slog.Logger
+	buf    []byte
+	tail   []string
+}
+
+func newMCPStderrWriter(server string, logger *slog.Logger) *mcpStderrWriter {
+	return &mcpStderrWriter{server: server, logger: logger}
+}
+
+func (w *mcpStderrWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, b := range p {
+		if b == '\n' {
+			w.emitLocked(string(w.buf))
+			w.buf = w.buf[:0]
+			continue
+		}
+		w.buf = append(w.buf, b)
+		if len(w.buf) >= mcpStderrMaxLineBytes {
+			w.emitLocked(string(w.buf))
+			w.buf = w.buf[:0]
+		}
+	}
+	return len(p), nil
+}
+
+func (w *mcpStderrWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) > 0 {
+		w.emitLocked(string(w.buf))
+		w.buf = w.buf[:0]
+	}
+}
+
+func (w *mcpStderrWriter) emitLocked(raw string) {
+	line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+	if line == "" {
+		return
+	}
+	redacted := security.RedactDiagnostic(line)
+	if redacted == "" {
+		return
+	}
+	logger := w.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Debug("mcp server stderr", "server", w.server, "output", redacted)
+	if len(w.tail) >= mcpStderrTailLines {
+		copy(w.tail, w.tail[1:])
+		w.tail[len(w.tail)-1] = redacted
+	} else {
+		w.tail = append(w.tail, redacted)
+	}
+}
+
+func (w *mcpStderrWriter) Tail() string {
+	w.Flush()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.tail) == 0 {
+		return ""
+	}
+	joined := strings.Join(w.tail, " | ")
+	if runes := []rune(joined); len(runes) > mcpStderrTailMaxChars {
+		return string(runes[:mcpStderrTailMaxChars]) + "..."
+	}
+	return joined
 }
 
 type httpClient struct {
@@ -450,7 +548,7 @@ func buildSafeEnv(extra []string) []string {
 	return env
 }
 
-func newStdioClient(ctx context.Context, command string, args, env []string) (*stdioClient, error) {
+func newStdioClient(ctx context.Context, serverName, command string, args, env []string) (*stdioClient, error) {
 	if err := evolution.CheckMCPCommandMalware(command, args); err != nil {
 		return nil, err
 	}
@@ -472,7 +570,8 @@ func newStdioClient(ctx context.Context, command string, args, env []string) (*s
 	if err != nil {
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
-	cmd.Stderr = nil
+	stderrWriter := newMCPStderrWriter(serverName, nil)
+	cmd.Stderr = stderrWriter
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", command, err)
@@ -482,6 +581,7 @@ func newStdioClient(ctx context.Context, command string, args, env []string) (*s
 		cmd:     cmd,
 		stdin:   stdin,
 		scanner: bufio.NewScanner(stdout),
+		stderr:  stderrWriter,
 		pending: make(map[int64]chan<- rpcResponse),
 	}
 	c.scanner.Buffer(nil, 10*1024*1024)
@@ -490,9 +590,19 @@ func newStdioClient(ctx context.Context, command string, args, env []string) (*s
 
 	if err := c.initialize(ctx); err != nil {
 		c.Close()
+		if tail := c.stderrTail(); tail != "" {
+			return nil, fmt.Errorf("%w (stderr: %s)", err, tail)
+		}
 		return nil, err
 	}
 	return c, nil
+}
+
+func (c *stdioClient) stderrTail() string {
+	if c.stderr == nil {
+		return ""
+	}
+	return c.stderr.Tail()
 }
 
 func (c *stdioClient) initialize(ctx context.Context) error {
@@ -555,8 +665,16 @@ func (c *stdioClient) call(ctx context.Context, method string, params any) (json
 	c.pending[id] = ch
 	c.mu.Unlock()
 	if method == "tools/call" {
-		_, finish := c.urls.begin(ctx, id)
+		call, finish := c.urls.begin(ctx, id)
 		defer finish()
+		if paramMap, ok := params.(map[string]any); ok {
+			copied := make(map[string]any, len(paramMap)+1)
+			for k, v := range paramMap {
+				copied[k] = v
+			}
+			copied["_meta"] = map[string]any{mcpCallIDMetaKey: call.token}
+			params = copied
+		}
 	}
 
 	defer func() {
@@ -675,7 +793,10 @@ func (c *stdioClient) readLoop() {
 				}
 				c.urls.observe(message.Method, message.Params)
 			} else {
-				call := c.urls.soleCall()
+				call := c.urls.callForMeta(message.Params)
+				if call == nil {
+					call = c.urls.soleCall()
+				}
 				c.respondToServer(message, call)
 			}
 			continue
@@ -726,6 +847,9 @@ func (c *stdioClient) Close() {
 	if c.cmd != nil && c.cmd.Process != nil {
 		c.cmd.Process.Kill()
 		c.cmd.Wait()
+	}
+	if c.stderr != nil {
+		c.stderr.Flush()
 	}
 }
 
@@ -1040,6 +1164,14 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 		call, finish := urls.begin(reqCtx, id)
 		origin = call
 		defer finish()
+		if paramMap, ok := params.(map[string]any); ok {
+			copied := make(map[string]any, len(paramMap)+1)
+			for k, v := range paramMap {
+				copied[k] = v
+			}
+			copied["_meta"] = map[string]any{mcpCallIDMetaKey: call.token}
+			params = copied
+		}
 	}
 
 	reqBody, err := json.Marshal(rpcRequest{
@@ -1453,7 +1585,7 @@ func handleConnect(ctx context.Context, store *MCPStore, params mcpConnectParams
 		}
 		connectCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 		defer cancel()
-		client, err = newStdioClient(connectCtx, params.Command, params.Args, env)
+		client, err = newStdioClient(connectCtx, params.Name, params.Command, params.Args, env)
 		if err != nil {
 			return nil, fmt.Errorf("connect to MCP server %q: %w", params.Name, err)
 		}
@@ -1556,16 +1688,20 @@ func handleList(store *MCPStore) (any, error) {
 	}
 
 	type toolInfo struct {
-		Name        string         `json:"name"`
-		Description string         `json:"description,omitempty"`
-		InputSchema map[string]any `json:"input_schema,omitempty"`
+		Name        string              `json:"name"`
+		Description string              `json:"description,omitempty"`
+		InputSchema map[string]any      `json:"input_schema,omitempty"`
+		Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
+		Direct      bool                `json:"direct,omitempty"`
 	}
 	type serverInfo struct {
-		Name      string     `json:"name"`
-		Command   string     `json:"command"`
-		ToolCount int        `json:"tool_count"`
-		Tools     []toolInfo `json:"tools"`
-		Revision  uint64     `json:"revision"`
+		Name        string     `json:"name"`
+		Command     string     `json:"command"`
+		ToolCount   int        `json:"tool_count"`
+		DirectCount int        `json:"direct_count,omitempty"`
+		DirectTools []string   `json:"direct_tools,omitempty"`
+		Tools       []toolInfo `json:"tools"`
+		Revision    uint64     `json:"revision"`
 	}
 
 	var servers []serverInfo
@@ -1576,22 +1712,30 @@ func handleList(store *MCPStore) (any, error) {
 		s.toolsMu.RUnlock()
 
 		var infos []toolInfo
+		var directTools []string
 		for _, t := range tools {
+			fullName := MCPToolName(s.config.Name, t.Name)
+			direct := store.directActive[fullName]
+			if direct {
+				directTools = append(directTools, fullName)
+			}
 			infos = append(infos, toolInfo{
-				Name:        t.Name,
+				Name:        fullName,
 				Description: t.Description,
 				InputSchema: t.InputSchema,
+				Annotations: t.Annotations.clone(),
+				Direct:      direct,
 			})
 		}
-		for i := range infos {
-			infos[i].Name = MCPToolName(s.config.Name, infos[i].Name)
-		}
+		sort.Strings(directTools)
 		servers = append(servers, serverInfo{
-			Name:      s.config.Name,
-			Command:   s.config.Command,
-			ToolCount: len(tools),
-			Tools:     infos,
-			Revision:  revision,
+			Name:        s.config.Name,
+			Command:     s.config.Command,
+			ToolCount:   len(tools),
+			DirectCount: len(directTools),
+			DirectTools: directTools,
+			Tools:       infos,
+			Revision:    revision,
 		})
 	}
 

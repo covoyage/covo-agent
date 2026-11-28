@@ -442,20 +442,25 @@ func buildGoalTranscript(messages []agentcore.Message, maxChars int) string {
 }
 
 // carriedStateForCompaction renders a compact block of the agent's live state —
-// the active goal objective and any unfinished todos — to be injected into a
-// compaction summary so they survive context reconstruction. Returns "" when
-// there is nothing to carry. Reads are cheap (in-memory todos + a goal DB get).
+// carriedStateForCompaction builds a compact summary of active session state —
+// the active goal objective, unfinished tasks, and active/recent subagent runs —
+// to be injected into a compaction summary so they survive context reconstruction.
+// Returns "" when there is nothing to carry.
 func (ca *CovoAgent) carriedStateForCompaction() string {
 	var b strings.Builder
-	if sid := ca.SessionManager().CurrentID(); sid != "" && ca.GoalStore() != nil {
-		if g, err := ca.GoalStore().Get(context.Background(), sid); err == nil &&
-			g != nil && g.Status == goal.StatusActive && strings.TrimSpace(g.Objective) != "" {
-			b.WriteString("Active goal: " + strings.TrimSpace(g.Objective) + "\n")
+	if sm := ca.SessionManager(); sm != nil {
+		if sid := sm.CurrentID(); sid != "" && ca.GoalStore() != nil {
+			if g, err := ca.GoalStore().Get(context.Background(), sid); err == nil &&
+				g != nil && g.Status == goal.StatusActive && strings.TrimSpace(g.Objective) != "" {
+				b.WriteString("Active goal: " + strings.TrimSpace(g.Objective) + "\n")
+			}
 		}
 	}
 	// Prefer kanban board as source of truth for unfinished tasks.
+	usedKanban := false
 	if km := ca.KanbanManager(); km != nil {
 		if board := km.ActiveBoard(); board != nil && len(board.Tasks) > 0 {
+			usedKanban = true
 			var lines []string
 			for _, s := range []kanban.TaskStatus{kanban.StatusBacklog, kanban.StatusTodo, kanban.StatusInProgress} {
 				for _, t := range board.TasksByStatus(s) {
@@ -465,20 +470,56 @@ func (ca *CovoAgent) carriedStateForCompaction() string {
 			if len(lines) > 0 {
 				b.WriteString("Unfinished kanban tasks:\n" + strings.Join(lines, "\n") + "\n")
 			}
-			return strings.TrimSpace(b.String())
 		}
 	}
 
 	// Fallback: lightweight in-memory todos.
-	if store := ca.TodoStore(); store != nil {
+	if !usedKanban {
+		if store := ca.TodoStore(); store != nil {
+			var lines []string
+			for _, t := range store.Read() {
+				if t.Status == toolsplanning.TodoPending || t.Status == toolsplanning.TodoInProgress {
+					lines = append(lines, fmt.Sprintf("  - [%s] %s", t.Status, t.Content))
+				}
+			}
+			if len(lines) > 0 {
+				b.WriteString("Unfinished todos:\n" + strings.Join(lines, "\n") + "\n")
+			}
+		}
+	}
+
+	// Preserve active and recent subagent run IDs so parent turns can continue
+	// inspecting, steering, or waiting on child sessions after compaction.
+	if reg := ca.SubagentRegistry(); reg != nil {
+		runs := reg.List(false)
 		var lines []string
-		for _, t := range store.Read() {
-			if t.Status == toolsplanning.TodoPending || t.Status == toolsplanning.TodoInProgress {
-				lines = append(lines, fmt.Sprintf("  - [%s] %s", t.Status, t.Content))
+		const (
+			maxCarriedSubagents        = 12
+			maxCarriedFinishedSubagent = 5
+		)
+		finishedCount := 0
+		for _, run := range runs {
+			if len(lines) >= maxCarriedSubagents {
+				break
+			}
+			if run.Status != "running" {
+				if finishedCount >= maxCarriedFinishedSubagent {
+					continue
+				}
+				finishedCount++
+			}
+			taskSummary := strings.Join(strings.Fields(run.Task), " ")
+			if runes := []rune(taskSummary); len(runes) > 120 {
+				taskSummary = string(runes[:120]) + "..."
+			}
+			if taskSummary != "" {
+				lines = append(lines, fmt.Sprintf("  - [%s] %s: %s", run.Status, run.ID, taskSummary))
+			} else {
+				lines = append(lines, fmt.Sprintf("  - [%s] %s", run.Status, run.ID))
 			}
 		}
 		if len(lines) > 0 {
-			b.WriteString("Unfinished todos:\n" + strings.Join(lines, "\n") + "\n")
+			b.WriteString("Subagent runs:\n" + strings.Join(lines, "\n") + "\n")
 		}
 	}
 	return strings.TrimSpace(b.String())
