@@ -12,6 +12,7 @@ import (
 
 	"github.com/covoyage/covo-agent/internal/agent"
 	"github.com/covoyage/covo-agent/internal/cli"
+	"github.com/covoyage/covo-agent/internal/contextdata"
 	agenttools "github.com/covoyage/covo-agent/internal/tools"
 	acplib "github.com/covoyage/covonaut/acp"
 	"github.com/covoyage/covonaut/agentcore"
@@ -109,5 +110,57 @@ func TestFileSessionStoreMissingIsDistinct(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(store.path), "acp_sessions.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestACPHostContextDoesNotDuplicateAfterSubdirectoryContext(t *testing.T) {
+	ca, err := agent.NewCovoAgent(agent.CovoAgentConfig{
+		Mode: agent.ModeGeneral, Provider: &transitionACPProvider{}, ProviderName: "mock",
+		Model: "model", HomeDir: t.TempDir(), WorkingDir: t.TempDir(), ToolProfile: "minimal",
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := newCovoAgentInstance(ca, &cli.Config{})
+	defer instance.Close()
+	instance.hostContext = `{"source":"acp-host","instructions":"host brief v1"}`
+
+	if _, err := instance.Run(context.Background(), "first turn"); err != nil {
+		t.Fatal(err)
+	}
+	subMsg, err := contextdata.NewMessage(contextdata.ProjectName, `<project_instructions path="sub/AGENTS.md">sub rule</project_instructions>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca.State().AddMessage(subMsg)
+
+	if _, err := instance.Run(context.Background(), "second turn"); err != nil {
+		t.Fatal(err)
+	}
+	hostCount := 0
+	for _, m := range ca.State().Messages() {
+		if contextdata.IsACPHostMessage(m) {
+			hostCount++
+		}
+	}
+	if hostCount != 1 {
+		t.Fatalf("expected 1 ACP host context message after subdirectory context, got %d", hostCount)
+	}
+
+	instance.hostContext = `{"source":"acp-host","instructions":"host brief v2"}`
+	if _, err := instance.Run(context.Background(), "third turn"); err != nil {
+		t.Fatal(err)
+	}
+	hostCount = 0
+	var latest string
+	for _, m := range ca.State().Messages() {
+		if contextdata.IsACPHostMessage(m) {
+			hostCount++
+			latest = m.Content
+		}
+	}
+	if hostCount != 2 || latest != instance.hostContext {
+		t.Fatalf("updated ACP host context not appended cleanly: count=%d latest=%q", hostCount, latest)
 	}
 }

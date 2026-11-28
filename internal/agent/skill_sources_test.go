@@ -1,8 +1,16 @@
 package agent
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+
+	"github.com/covoyage/covo-agent/internal/agent/approval"
+	"github.com/covoyage/covo-agent/internal/cli"
+	"github.com/covoyage/covo-agent/internal/evolution"
+	"github.com/covoyage/covonaut/skill"
 )
 
 func TestEcosystemSkillRoots(t *testing.T) {
@@ -93,5 +101,105 @@ func TestSkillLoadPathsWorkspaceBeatsManaged(t *testing.T) {
 	}
 	if paths[len(paths)-1] != covo {
 		t.Errorf("managed dir should be last among built-in roots, got %v", paths)
+	}
+}
+
+func TestWorkspaceSkillPermissionsAndSymlinkContainment(t *testing.T) {
+	osHome := t.TempDir()
+	t.Setenv("HOME", osHome)
+	covoHome := t.TempDir()
+	workDir := t.TempDir()
+	extraRoot := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Workspace-only excludes personal $HOME ecosystems while keeping extraWorkspaceRoots and managed skills.
+	paths := skillLoadPathsForWorkspace(filepath.Join(covoHome, "skills"), workDir, []string{extraRoot}, true, nil)
+	hasExtra := false
+	for _, p := range paths {
+		if strings.HasPrefix(p, osHome+string(filepath.Separator)) {
+			t.Fatalf("workspace-only skill paths leaked personal HOME root: %q", p)
+		}
+		if p == filepath.Join(extraRoot, "skills") {
+			hasExtra = true
+		}
+	}
+	if !hasExtra {
+		t.Fatalf("expected extraWorkspaceRoots skills dir in %v", paths)
+	}
+
+	// Write allowed, policy-denied, and symlink-escaping skills in workspace.
+	writeSkill := func(file, name string) {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "---\nname: " + name + "\ndescription: desc\n---\nbody for " + name + "\n"
+		if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allowedSkill := filepath.Join(workDir, "skills", "allowed", "SKILL.md")
+	deniedSkill := filepath.Join(workDir, "skills", "restricted", "SKILL.md")
+	outsideFile := filepath.Join(outsideDir, "secret.md")
+	writeSkill(allowedSkill, "allowed")
+	writeSkill(deniedSkill, "restricted")
+	writeSkill(outsideFile, "escaped")
+
+	escapedDir := filepath.Join(workDir, "skills", "escaped")
+	if err := os.MkdirAll(escapedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(escapedDir, "SKILL.md")); err != nil {
+		t.Skip(err)
+	}
+
+	cli.Override("exec-policy", true)
+	t.Cleanup(func() { cli.Override("exec-policy", false) })
+	policyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(policyDir, "policy.yaml"), []byte("paths:\n  deny:\n    - \"Read(skills/restricted/**)\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sys := approval.NewSystem(approval.Config{StorageDir: t.TempDir(), NonInteractive: true})
+	if err := sys.LoadPolicyFromDirs(policyDir); err != nil {
+		t.Fatal(err)
+	}
+
+	ca := &CovoAgent{
+		homeDir:             covoHome,
+		workDir:             workDir,
+		extraWorkspaceRoots: []string{extraRoot},
+		workspaceOnly:       true,
+		trustedSkillRoots:   []string{filepath.Join(covoHome, "skills")},
+		approvalSystem:      sys,
+	}
+
+	sm := evolution.NewSkillManager(filepath.Join(covoHome, "skills"), nil)
+	sm.SetExtraRoots([]string{filepath.Join(workDir, "skills")})
+	sm.SetReadCheck(ca.checkSkillRead)
+
+	if content, err := sm.Read("allowed"); err != nil || !strings.Contains(content, "body for allowed") {
+		t.Fatalf("allowed skill read failed: content=%q err=%v", content, err)
+	}
+	if _, err := sm.Read("restricted"); err == nil || !strings.Contains(err.Error(), "path policy") {
+		t.Fatalf("expected path policy denial for restricted skill, got %v", err)
+	}
+	if _, err := sm.Read("escaped"); err == nil {
+		t.Fatal("expected symlink-escaping skill read to fail")
+	}
+
+	listed, err := sm.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Name != "allowed" {
+		t.Fatalf("expected List() to include only allowed skill, got %+v", listed)
+	}
+
+	loaded, _, err := skill.Load(filepath.Join(workDir, "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := filterLoadedSkillsWithPolicy(loaded, nil, runtime.GOOS, ca.checkSkillRead)
+	if len(kept) != 1 || kept[0].Name != "allowed" {
+		t.Fatalf("expected filterLoadedSkillsWithPolicy to keep only allowed skill, got %+v", kept)
 	}
 }

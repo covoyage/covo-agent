@@ -28,14 +28,15 @@ func NewReviewCommand() *cobra.Command {
 			if len(args) > 0 {
 				base = args[0]
 			}
-			return runReview(cmd.OutOrStdout(), base, apply)
+			trust, _ := cmd.Flags().GetBool("trust")
+			return runReview(cmd.OutOrStdout(), base, apply, trust)
 		},
 	}
 	cmd.Flags().BoolVar(&apply, "apply", false, "write review.patch from suggestions")
 	return cmd
 }
 
-func runReview(w io.Writer, base string, apply bool) error {
+func runReview(w io.Writer, base string, apply, trust bool) error {
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("git is required for review")
 	}
@@ -89,7 +90,7 @@ func runReview(w io.Writer, base string, apply bool) error {
 
 Be direct and focus on meaningful problems.`)
 
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadNonInteractiveConfig("", trust)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}

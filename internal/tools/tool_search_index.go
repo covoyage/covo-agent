@@ -39,6 +39,7 @@ type toolSearchDocument struct {
 	description     string
 	parameters      json.RawMessage
 	source          *toolSearchSource
+	annotations     *MCPToolAnnotations
 	length          int
 }
 
@@ -61,8 +62,9 @@ type toolSearchField struct {
 
 type toolSearchDefinition struct {
 	agentcore.ToolDefinition
-	RetrievalTerms []string          `json:"retrieval_terms,omitempty"`
-	Source         *toolSearchSource `json:"source,omitempty"`
+	RetrievalTerms []string            `json:"retrieval_terms,omitempty"`
+	Source         *toolSearchSource   `json:"source,omitempty"`
+	Annotations    *MCPToolAnnotations `json:"annotations,omitempty"`
 }
 
 type toolSearchSource struct {
@@ -96,6 +98,7 @@ func (cache *toolSearchCache) snapshotCatalog(entries []toolSearchDefinition) (*
 		if cached != nil && cached.definition.Description == definition.Description &&
 			slices.Equal(cached.definition.RetrievalTerms, definition.RetrievalTerms) &&
 			toolSearchSourceEqual(cached.definition.Source, definition.Source) &&
+			mcpAnnotationsEqual(cached.definition.Annotations, definition.Annotations) &&
 			toolSearchJSONEqual(definition.Parameters, cached.definition.Parameters) {
 			documents[definition.Name] = cached
 			continue
@@ -113,6 +116,10 @@ func (cache *toolSearchCache) snapshotCatalog(entries []toolSearchDefinition) (*
 		if definition.Source != nil {
 			source := *definition.Source
 			frozen.Source, document.source = &source, &source
+		}
+		if definition.Annotations != nil {
+			ann := definition.Annotations.clone()
+			frozen.Annotations, document.annotations = ann, ann
 		}
 		documents[definition.Name] = &toolSearchCachedDocument{
 			definition: frozen, document: document, frequencies: prepared.frequencies, prepared: prepared,
@@ -154,6 +161,23 @@ func toolSearchSourceEqual(left, right *toolSearchSource) bool {
 		return left == right
 	}
 	return *left == *right
+}
+
+func mcpAnnotationsEqual(left, right *MCPToolAnnotations) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	boolPtrEqual := func(a, b *bool) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		return *a == *b
+	}
+	return left.Title == right.Title &&
+		boolPtrEqual(left.ReadOnlyHint, right.ReadOnlyHint) &&
+		boolPtrEqual(left.DestructiveHint, right.DestructiveHint) &&
+		boolPtrEqual(left.IdempotentHint, right.IdempotentHint) &&
+		boolPtrEqual(left.OpenWorldHint, right.OpenWorldHint)
 }
 
 func toolSearchJSONEqual(current, frozen any) bool {
@@ -496,6 +520,9 @@ func (index *toolSearchIndex) search(query string, limit int) map[string]any {
 		})
 		if document.source != nil {
 			matches[len(matches)-1]["source"] = *document.source
+		}
+		if document.annotations != nil {
+			matches[len(matches)-1]["annotations"] = document.annotations.clone()
 		}
 	}
 	result["matches"] = matches

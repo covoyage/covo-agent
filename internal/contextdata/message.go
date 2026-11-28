@@ -25,6 +25,19 @@ func IsMessage(message agentcore.Message) bool {
 		strings.HasPrefix(message.Content, Prefix) && strings.HasSuffix(message.Content, Suffix)
 }
 
+func IsACPHostMessage(message agentcore.Message) bool {
+	if message.Role != agentcore.RoleUser || message.Name != ProjectName || IsMessage(message) {
+		return false
+	}
+	if message.Metadata != nil && message.Metadata["covo_context_source"] == "acp-host" {
+		return true
+	}
+	var payload struct {
+		Source string `json:"source"`
+	}
+	return json.Unmarshal([]byte(message.Content), &payload) == nil && payload.Source == "acp-host"
+}
+
 func NewMessage(name string, data any) (agentcore.Message, error) {
 	if !IsSource(name) {
 		return agentcore.Message{}, fmt.Errorf("unsupported external context source %q", name)

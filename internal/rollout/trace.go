@@ -36,12 +36,14 @@ type TraceHistory struct {
 
 // RolloutRef summarises a rollout that participated in the reduction.
 type RolloutRef struct {
-	ID        string `json:"id"`
-	SessionID string `json:"session_id"`
-	ParentID  string `json:"parent_id,omitempty"`
-	Model     string `json:"model"`
-	Provider  string `json:"provider,omitempty"`
-	TurnCount int    `json:"turn_count"`
+	ID               string `json:"id"`
+	SessionID        string `json:"session_id"`
+	ParentID         string `json:"parent_id,omitempty"`
+	Model            string `json:"model"`
+	Provider         string `json:"provider,omitempty"`
+	TurnCount        int    `json:"turn_count"`
+	PartialPayloads  bool   `json:"partial_payloads,omitempty"`
+	CompletionStatus string `json:"completion_status,omitempty"`
 }
 
 // TraceNode is a single semantic node in the reduced graph.
@@ -127,15 +129,30 @@ func ReduceTrace(rollouts []*Rollout) *TraceGraph {
 			g.MCPEvidence = append(g.MCPEvidence, TraceMCPEvidence{RolloutID: r.ID, Events: r.MCPEvidence})
 		}
 		if len(r.History) > 0 {
-			g.Histories = append(g.Histories, TraceHistory{RolloutID: r.ID, Source: "observed_state_not_disk_verified", Revisions: r.History})
+			source := "observed_state_not_disk_verified"
+			for _, rev := range r.History {
+				if rev.Omitted {
+					source = "partial_omitted"
+					break
+				}
+			}
+			g.Histories = append(g.Histories, TraceHistory{RolloutID: r.ID, Source: source, Revisions: r.History})
+		}
+		var partial bool
+		var completionStatus string
+		if r.Metadata != nil {
+			partial = r.Metadata["partial_payloads"] == "true"
+			completionStatus = r.Metadata["completion_status"]
 		}
 		g.Rollouts = append(g.Rollouts, RolloutRef{
-			ID:        r.ID,
-			SessionID: r.SessionID,
-			ParentID:  r.ParentID,
-			Model:     r.Model,
-			Provider:  r.Provider,
-			TurnCount: len(r.Turns),
+			ID:               r.ID,
+			SessionID:        r.SessionID,
+			ParentID:         r.ParentID,
+			Model:            r.Model,
+			Provider:         r.Provider,
+			TurnCount:        len(r.Turns),
+			PartialPayloads:  partial,
+			CompletionStatus: completionStatus,
 		})
 		anchor := nodeID(r.ID, "rollout", 0)
 		anchorTbl[r.ID] = anchor

@@ -82,7 +82,7 @@ func (ca *CovoAgent) InspectTools() ToolInspect {
 
 // InspectSkills returns loaded skills plus gating/collision reasons.
 func (ca *CovoAgent) InspectSkills() []SkillCatalogEntry {
-	entries := inspectSkillCatalog(ca.loadedSkills, ca.baseCfg.SkillDisabled, runtime.GOOS, ca.workDir)
+	entries := inspectSkillCatalogWithPolicy(ca.loadedSkills, ca.baseCfg.SkillDisabled, runtime.GOOS, ca.workDir, ca.checkSkillRead)
 	collided := map[string]string{}
 	for _, d := range ca.skillDiags {
 		if !strings.Contains(d.Message, "collides") {

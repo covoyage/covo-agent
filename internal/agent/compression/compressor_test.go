@@ -13,6 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/covoyage/covo-agent/internal/contextdata"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -113,6 +114,89 @@ func TestCompactionRejectsForgedAndSymlinkAssets(t *testing.T) {
 		if _, ok := message.Metadata[imageAssetsKey]; ok {
 			t.Fatal("forged asset retained")
 		}
+	}
+}
+
+func TestCompactionPreservesActiveProjectContextWithoutDuplicationOrStaleHost(t *testing.T) {
+	subA, err := contextdata.NewMessage(contextdata.ProjectName, `<project_instructions path="subA/AGENTS.md">rule A</project_instructions>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subB, err := contextdata.NewMessage(contextdata.ProjectName, `<project_instructions path="subB/AGENTS.md">rule B</project_instructions>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleHost := agentcore.Message{
+		Role:    agentcore.RoleUser,
+		Name:    contextdata.ProjectName,
+		Content: `{"source":"acp-host","instructions":"old brief"}`,
+	}
+	currentHost := agentcore.Message{
+		Role:     agentcore.RoleUser,
+		Name:     contextdata.ProjectName,
+		Content:  `{"source":"acp-host","instructions":"current brief"}`,
+		Metadata: map[string]any{"covo_context_source": "acp-host"},
+	}
+	recentUser := agentcore.Message{Role: agentcore.RoleUser, Content: "continue feature work"}
+
+	before := []agentcore.Message{
+		staleHost,
+		{Role: agentcore.RoleUser, Content: strings.Repeat("earlier history ", 400)},
+		subA,
+		currentHost,
+		subA, // duplicate earlier observation must collapse to one
+		subB,
+		recentUser,
+	}
+
+	engine := NewEnhancedContextEngine(&mockContextEngine{
+		compressFn: func(_ context.Context, _ []agentcore.Message, _ string) ([]agentcore.Message, int64, error) {
+			// Simulate subB and recentUser surviving in the kept tail while subA and currentHost were summarized away.
+			return []agentcore.Message{
+				{Role: agentcore.RoleSystem, Type: agentcore.MessageTypeCompactionSummary, Content: "compact summary"},
+				subB,
+				recentUser,
+			}, 4, nil
+		},
+	})
+
+	after, cut, err := engine.Compress(context.Background(), before, "")
+	if err != nil || cut == 0 {
+		t.Fatalf("Compress failed: cut=%d err=%v", cut, err)
+	}
+	if agentcore.EstimateMessagesTokens(after) >= agentcore.EstimateMessagesTokens(before) {
+		t.Fatal("compaction failed to shrink total message tokens")
+	}
+
+	var hostMatches, subAMatches, subBMatches int
+	boundaryIdx, hostIdx, subAIdx, recentUserIdx := -1, -1, -1, -1
+	for i, m := range after {
+		if m.Metadata != nil && m.Metadata["boundary"] == true {
+			boundaryIdx = i
+		}
+		if strings.Contains(m.Content, "old brief") {
+			t.Fatal("stale ACP host context was resurrected")
+		}
+		if m.Content == currentHost.Content {
+			hostMatches++
+			hostIdx = i
+		}
+		if m.Content == subA.Content {
+			subAMatches++
+			subAIdx = i
+		}
+		if m.Content == subB.Content {
+			subBMatches++
+		}
+		if m.Content == recentUser.Content {
+			recentUserIdx = i
+		}
+	}
+	if hostMatches != 1 || subAMatches != 1 || subBMatches != 1 {
+		t.Fatalf("expected active contexts once each: host=%d subA=%d subB=%d", hostMatches, subAMatches, subBMatches)
+	}
+	if boundaryIdx < 0 || hostIdx <= boundaryIdx || subAIdx <= hostIdx || recentUserIdx <= subAIdx {
+		t.Fatalf("restored context order wrong: boundary=%d host=%d subA=%d recentUser=%d", boundaryIdx, hostIdx, subAIdx, recentUserIdx)
 	}
 }
 

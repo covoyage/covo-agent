@@ -12,13 +12,17 @@ import (
 // HistoryRevision replaces the suffix after Prefix messages. Revisions are
 // positional: identical messages never stand in for one another's identity.
 type HistoryRevision struct {
-	Revision  int                 `json:"revision"`
-	SessionID string              `json:"session_id,omitempty"`
-	Boundary  string              `json:"boundary"`
-	Turn      int                 `json:"turn"`
-	At        time.Time           `json:"at"`
-	Prefix    int                 `json:"prefix"`
-	Messages  []agentcore.Message `json:"messages"`
+	Revision      int                 `json:"revision"`
+	SessionID     string              `json:"session_id,omitempty"`
+	Boundary      string              `json:"boundary"`
+	Turn          int                 `json:"turn"`
+	At            time.Time           `json:"at"`
+	Prefix        int                 `json:"prefix"`
+	Messages      []agentcore.Message `json:"messages"`
+	Omitted       bool                `json:"omitted,omitempty"`
+	OmittedBytes  int                 `json:"omitted_bytes,omitempty"`
+	OmittedSHA256 string              `json:"omitted_sha256,omitempty"`
+	OmittedReason string              `json:"omitted_reason,omitempty"`
 }
 
 // ObservedHistory reconstructs the latest observed state. Legacy traces return
@@ -26,6 +30,9 @@ type HistoryRevision struct {
 func (r *Rollout) ObservedHistory() (messages []agentcore.Message, known bool, err error) {
 	session := ""
 	for i, revision := range r.History {
+		if revision.Omitted {
+			return nil, false, fmt.Errorf("history revision %d omitted (%s)", revision.Revision, revision.OmittedReason)
+		}
 		if revision.Revision != i+1 || revision.Prefix < 0 || revision.Prefix > len(messages) ||
 			(revision.SessionID != session && revision.Prefix != 0) {
 			return nil, false, fmt.Errorf("invalid history revision %d", revision.Revision)
@@ -88,6 +95,10 @@ func (r *Recorder) RecordHistory(session, boundary string, messages []agentcore.
 	if r.store != nil {
 		return r.appendEventLocked(journalEvent{Kind: "history", History: &revision})
 	}
-	r.rollout.History = append(r.rollout.History, revision)
+	ev := journalEvent{Kind: "history", History: &revision}
+	if !r.prepareBudgetedEventLocked(&ev) || ev.History == nil {
+		return r.recordErr
+	}
+	r.rollout.History = append(r.rollout.History, *ev.History)
 	return r.recordErr
 }

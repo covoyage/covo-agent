@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/safego"
+	"github.com/covoyage/covo-agent/internal/security"
 )
 
 const (
@@ -77,10 +78,16 @@ type HookResponse struct {
 	Context  string `json:"context,omitempty"`
 }
 
+const (
+	HookFailureContinue = "continue"
+	HookFailureBlock    = "block"
+)
+
 type ShellHookSpec struct {
 	Event           string         `json:"event"`
 	Command         string         `json:"command"`
 	Matcher         string         `json:"matcher,omitempty"`
+	OnFailure       string         `json:"on_failure,omitempty"`
 	Timeout         time.Duration  `json:"-"`
 	Async           bool           `json:"async,omitempty"`
 	ContentPaths    []string       `json:"content_paths,omitempty"`
@@ -88,6 +95,10 @@ type ShellHookSpec struct {
 	contentRoot     string
 	contentKey      string
 	bindingKey      string
+}
+
+func (s *ShellHookSpec) blocksOnFailure() bool {
+	return s != nil && s.OnFailure == HookFailureBlock && !s.Async
 }
 
 // normalizeEvent canonicalizes an event name so both Claude Code camelCase
@@ -490,6 +501,17 @@ func (m *ShellHookManager) recordAllowlist(event, command string) error {
 
 func (m *ShellHookManager) prepareHook(spec *ShellHookSpec) error {
 	spec.Event = normalizeEvent(spec.Event)
+	onFailure := strings.ToLower(strings.TrimSpace(spec.OnFailure))
+	if onFailure == "" {
+		onFailure = HookFailureContinue
+	}
+	if onFailure != HookFailureContinue && onFailure != HookFailureBlock {
+		return fmt.Errorf("unsupported shell hook on_failure policy %q (must be %q or %q)", spec.OnFailure, HookFailureContinue, HookFailureBlock)
+	}
+	if spec.Async && onFailure == HookFailureBlock {
+		return fmt.Errorf("async shell hook for %s cannot use on_failure=%q", spec.Event, HookFailureBlock)
+	}
+	spec.OnFailure = onFailure
 	if spec.Timeout <= 0 {
 		spec.Timeout = defaultHookTimeout
 	}
@@ -700,6 +722,8 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 				Matcher        string          `json:"Matcher"`
 				TimeoutSeconds float64         `json:"TimeoutSeconds"`
 				Async          bool            `json:"Async"`
+				OnFailure      string          `json:"OnFailure"`
+				OnFailureSnake string          `json:"on_failure"`
 				ContentPaths   json.RawMessage `json:"content_paths"`
 			} `json:"Hooks"`
 		}
@@ -716,12 +740,17 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 				if h.Matcher != "" {
 					matcher = h.Matcher
 				}
+				onFailure := h.OnFailure
+				if onFailure == "" {
+					onFailure = h.OnFailureSnake
+				}
 				specs = append(specs, hookConfigWithContent(map[string]any{
-					"event":   h.Type,
-					"command": h.Command,
-					"matcher": matcher,
-					"timeout": h.TimeoutSeconds,
-					"async":   h.Async,
+					"event":      h.Type,
+					"command":    h.Command,
+					"matcher":    matcher,
+					"timeout":    h.TimeoutSeconds,
+					"async":      h.Async,
+					"on_failure": onFailure,
 				}, h.ContentPaths))
 			}
 		}
@@ -752,14 +781,18 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 			TimeoutSeconds float64         `json:"TimeoutSeconds"`
 			Timeout        float64         `json:"Timeout"`
 			Async          bool            `json:"Async"`
+			OnFailure      string          `json:"OnFailure"`
+			OnFailureSnake string          `json:"on_failure"`
 			ContentPaths   json.RawMessage `json:"content_paths"`
 			Handlers       []struct {
-				Type         string          `json:"Type"`
-				Command      string          `json:"Command"`
-				Timeout      float64         `json:"Timeout"`
-				TimeoutSec   float64         `json:"TimeoutSec"`
-				Async        bool            `json:"Async"`
-				ContentPaths json.RawMessage `json:"content_paths"`
+				Type           string          `json:"Type"`
+				Command        string          `json:"Command"`
+				Timeout        float64         `json:"Timeout"`
+				TimeoutSec     float64         `json:"TimeoutSec"`
+				Async          bool            `json:"Async"`
+				OnFailure      string          `json:"OnFailure"`
+				OnFailureSnake string          `json:"on_failure"`
+				ContentPaths   json.RawMessage `json:"content_paths"`
 			} `json:"Hooks"`
 		}
 		if err := json.Unmarshal(hooksRaw, &hooks); err != nil {
@@ -781,12 +814,17 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 						if handler.TimeoutSec > 0 {
 							timeout = handler.TimeoutSec
 						}
+						onFailure := handler.OnFailure
+						if onFailure == "" {
+							onFailure = handler.OnFailureSnake
+						}
 						specs = append(specs, hookConfigWithContent(map[string]any{
-							"event":   event,
-							"command": handler.Command,
-							"matcher": matcher,
-							"timeout": timeout,
-							"async":   handler.Async,
+							"event":      event,
+							"command":    handler.Command,
+							"matcher":    matcher,
+							"timeout":    timeout,
+							"async":      handler.Async,
+							"on_failure": onFailure,
 						}, handler.ContentPaths))
 					}
 					continue
@@ -798,12 +836,17 @@ func parseClaudeHooks(data []byte) ([]map[string]any, error) {
 				if h.Timeout > 0 {
 					timeout = h.Timeout
 				}
+				onFailure := h.OnFailure
+				if onFailure == "" {
+					onFailure = h.OnFailureSnake
+				}
 				specs = append(specs, hookConfigWithContent(map[string]any{
-					"event":   event,
-					"command": h.Command,
-					"matcher": matcher,
-					"timeout": timeout,
-					"async":   h.Async,
+					"event":      event,
+					"command":    h.Command,
+					"matcher":    matcher,
+					"timeout":    timeout,
+					"async":      h.Async,
+					"on_failure": onFailure,
 				}, h.ContentPaths))
 			}
 		}
@@ -841,12 +884,14 @@ func parseCodexHooks(data []byte) ([]map[string]any, error) {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
 			Hooks   []struct {
-				Type         string          `json:"type"`
-				Command      string          `json:"command"`
-				Timeout      float64         `json:"timeout"`
-				TimeoutSec   float64         `json:"timeoutSec"`
-				Async        bool            `json:"async"`
-				ContentPaths json.RawMessage `json:"content_paths"`
+				Type           string          `json:"type"`
+				Command        string          `json:"command"`
+				Timeout        float64         `json:"timeout"`
+				TimeoutSec     float64         `json:"timeoutSec"`
+				Async          bool            `json:"async"`
+				OnFailure      string          `json:"onFailure"`
+				OnFailureSnake string          `json:"on_failure"`
+				ContentPaths   json.RawMessage `json:"content_paths"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
@@ -876,12 +921,17 @@ func parseCodexHooks(data []byte) ([]map[string]any, error) {
 				if h.TimeoutSec > 0 {
 					timeout = h.TimeoutSec
 				}
+				onFailure := h.OnFailure
+				if onFailure == "" {
+					onFailure = h.OnFailureSnake
+				}
 				specs = append(specs, hookConfigWithContent(map[string]any{
-					"event":   event,
-					"command": h.Command,
-					"matcher": matcher,
-					"timeout": timeout,
-					"async":   h.Async,
+					"event":      event,
+					"command":    h.Command,
+					"matcher":    matcher,
+					"timeout":    timeout,
+					"async":      h.Async,
+					"on_failure": onFailure,
 				}, h.ContentPaths))
 			}
 		}
@@ -980,6 +1030,8 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 		return nil
 	}
 
+	var combined *HookResult
+	var contexts []string
 	for _, spec := range specs {
 		if spec.Event != event {
 			continue
@@ -988,10 +1040,11 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 			continue
 		}
 
-		// Circuit breaker: skip hooks that have tripped.
+		// Circuit breaker: skip fail-open hooks that have tripped.
+		// Required fail-closed (on_failure == "block") hooks never skip silently.
 		cbKey := shellHookKey(spec)
 		cb := m.getBreaker(cbKey)
-		if !cb.allowExecution() {
+		if !spec.blocksOnFailure() && !cb.allowExecution() {
 			// Breaker is open — skip this hook (fail open, don't block).
 			continue
 		}
@@ -1008,12 +1061,39 @@ func (m *ShellHookManager) Invoke(event string, payload *HookEvent) *HookResult 
 		}
 
 		result := m.executeHook(spec, payload, cb)
-		if result != nil && (result.Executed || result.Blocked) {
+		if result == nil {
+			continue
+		}
+		if result.Context != "" {
+			contexts = append(contexts, result.Context)
+		}
+		if result.Blocked {
+			if len(contexts) > 0 {
+				result.Context = strings.Join(contexts, "\n")
+			}
 			return result
+		}
+		if combined == nil && result.Executed {
+			cp := *result
+			combined = &cp
 		}
 	}
 
-	return nil
+	if combined != nil && len(contexts) > 0 {
+		combined.Context = strings.Join(contexts, "\n")
+	}
+	return combined
+}
+
+func hookExecutionFailureResult(spec *ShellHookSpec, detail string) *HookResult {
+	if !spec.blocksOnFailure() {
+		return nil
+	}
+	return &HookResult{
+		Executed: true,
+		Blocked:  true,
+		Reason:   fmt.Sprintf("required shell hook failed (%s): %s", spec.Event, detail),
+	}
 }
 
 // executeHook runs a single hook command with circuit-breaker-wrapped timeout.
@@ -1053,7 +1133,7 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 	stdinData, err := json.Marshal(payload)
 	if err != nil {
 		cb.recordFailure()
-		return nil
+		return hookExecutionFailureResult(spec, security.ErrorSummary(err))
 	}
 
 	// The configured hook timeout governs execution (clamped in Register);
@@ -1070,10 +1150,13 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 
 	err = cmd.Run()
 	if err != nil {
-		// Execution failure or timeout — record failure for circuit breaker
-		// and fail open (don't block the operation).
+		// Execution failure or timeout — record failure for circuit breaker;
+		// block continuation only when on_failure == "block".
 		cb.recordFailure()
-		return nil
+		if ctx.Err() == context.DeadlineExceeded {
+			return hookExecutionFailureResult(spec, "hook timed out")
+		}
+		return hookExecutionFailureResult(spec, security.ErrorSummary(err))
 	}
 
 	output := strings.TrimSpace(stdout.String())
@@ -1088,7 +1171,7 @@ func (m *ShellHookManager) executeHook(spec *ShellHookSpec, payload *HookEvent, 
 	if err := json.Unmarshal([]byte(output), &resp); err != nil {
 		// Invalid JSON output — record failure (the hook is misbehaving).
 		cb.recordFailure()
-		return nil
+		return hookExecutionFailureResult(spec, "invalid hook JSON output")
 	}
 
 	// Successful execution with valid response.

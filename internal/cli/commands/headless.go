@@ -26,7 +26,7 @@ func RunHeadless(opts *headless.Options) {
 	// error paths bypasses defers, so those branches flush explicitly too).
 	defer telemetry.ShutdownOtel(context.Background())
 
-	cfg, err := cli.LoadConfig()
+	cfg, err := cli.LoadNonInteractiveConfig("", opts.Trust)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}

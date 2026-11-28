@@ -353,15 +353,17 @@ func (s *ProcessStore) Poll(id string) map[string]any {
 
 	session.mu.Lock()
 	exited := session.exited
+	outputDone := session.outputDone
 	exitCode := session.exitCode
 	snapshot := session.snapshot(1000)
-	newOutput := snapshot.TotalBytes > 0 && !exited
+	draining := exited && !outputDone
+	newOutput := snapshot.TotalBytes > 0 && (!exited || draining)
 	metadata := make(map[string]any)
 	session.addOutputMetadata(metadata, snapshot)
 	session.mu.Unlock()
 
 	var retryMs int
-	if exited {
+	if exited && !draining {
 		s.resetPoll(id)
 	} else {
 		retryMs = s.recordPoll(id, newOutput)
@@ -378,7 +380,11 @@ func (s *ProcessStore) Poll(id string) map[string]any {
 	}
 	if exited {
 		result["exit_code"] = exitCode
-	} else if retryMs > 0 {
+	}
+	if draining {
+		result["draining"] = true
+	}
+	if (!exited || draining) && retryMs > 0 {
 		result["retry_in_ms"] = retryMs
 	}
 	for key, value := range metadata {
@@ -431,9 +437,14 @@ func (s *ProcessStore) ReadLog(id string, offset, limit int) map[string]any {
 }
 
 func (s *ProcessStore) Wait(id string, timeout int) map[string]any {
+	res, _ := s.WaitContext(context.Background(), id, timeout)
+	return res
+}
+
+func (s *ProcessStore) WaitContext(ctx context.Context, id string, timeout int) (map[string]any, error) {
 	session := s.Get(id)
 	if session == nil {
-		return notFoundResult(id)
+		return notFoundResult(id), nil
 	}
 
 	if timeout <= 0 {
@@ -454,7 +465,21 @@ func (s *ProcessStore) Wait(id string, timeout int) map[string]any {
 			"output":    snapshot.Text,
 		}
 		session.addOutputMetadata(result, snapshot)
-		return result
+		return result, nil
+	case <-ctx.Done():
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		snapshot := session.snapshot(1000)
+		result := map[string]any{
+			"status":         "cancelled",
+			"output":         snapshot.Text,
+			"process_exited": session.exited,
+		}
+		if session.exited {
+			result["exit_code"] = session.exitCode
+		}
+		session.addOutputMetadata(result, snapshot)
+		return result, ctx.Err()
 	case <-timer.C:
 		session.mu.Lock()
 		defer session.mu.Unlock()
@@ -469,7 +494,7 @@ func (s *ProcessStore) Wait(id string, timeout int) map[string]any {
 			result["exit_code"] = session.exitCode
 		}
 		session.addOutputMetadata(result, snapshot)
-		return result
+		return result, nil
 	}
 }
 
@@ -780,7 +805,7 @@ func BuildProcessTool(store *ProcessStore) *agentcore.Tool {
 				if params.SessionID == "" {
 					return nil, fmt.Errorf("session_id is required for wait action")
 				}
-				return store.Wait(params.SessionID, params.Timeout), nil
+				return store.WaitContext(ctx, params.SessionID, params.Timeout)
 
 			case "kill":
 				if params.SessionID == "" {

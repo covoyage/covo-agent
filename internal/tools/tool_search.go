@@ -254,6 +254,9 @@ func buildToolDescribeToolWithCatalog(getCatalog func(context.Context) ([]toolSe
 					if td.Source != nil {
 						declaration["source"] = *td.Source
 					}
+					if td.Annotations != nil {
+						declaration["annotations"] = td.Annotations
+					}
 					return limitToolDescription(declaration, budget)
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
 
@@ -271,6 +272,21 @@ func (s *interactiveSession) interruptCurrentRun() bool {
 	return true
 }
 
+const steerInterruptGrace = 1200 * time.Millisecond
+
+func (s *interactiveSession) handleUserInterrupt() bool {
+	if last := s.lastSteeredAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < steerInterruptGrace {
+		// Consume the grace once so an intentional second Esc interrupts immediately.
+		if s.lastSteeredAt.CompareAndSwap(last, 0) {
+			if s.app != nil {
+				loadUIBus().PrintSystem("Steer just sent — press Esc again to interrupt the run.")
+			}
+			return false
+		}
+	}
+	return s.interruptCurrentRun()
+}
+
 func (s *interactiveSession) steerCurrentRun(text string) bool {
 	if s.agentRuntime == nil {
 		loadUIBus().PrintSystem(i18n.T("system.no_active_agent"))
@@ -282,6 +298,7 @@ func (s *interactiveSession) steerCurrentRun(text string) bool {
 		return false
 	}
 	ag.Steer(agentcore.Message{Role: agentcore.RoleUser, Content: text})
+	s.lastSteeredAt.Store(time.Now().UnixNano())
 	loadUIBus().PrintSystem(i18n.T("system.steered", "text", shared.Truncate(text, 60)))
 	return true
 }
@@ -448,17 +465,10 @@ func (s *interactiveSession) submitPromptWithOrigin(ctx context.Context, trimmed
 	}
 	trimmed = result.Message
 
-	// Expand [image:name] placeholders to full file paths from pasted images.
+	// Expand [image:name] placeholders to full file paths from pasted images,
+	// removing owned temp paste files whose placeholders were deleted by the user.
 	if automaticOrigin == nil {
-		s.pendingImages.Range(func(key, value any) bool {
-			name, _ := key.(string)
-			path, _ := value.(string)
-			if name != "" && path != "" {
-				trimmed = strings.ReplaceAll(trimmed, "[image:"+name+"]", "[image: "+path+"]")
-			}
-			s.pendingImages.Delete(key)
-			return true
-		})
+		trimmed = s.expandPendingImages(trimmed)
 	}
 	runCtx, admitErr := s.commitTurn(reservation)
 	if admitErr != nil {

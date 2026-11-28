@@ -59,9 +59,9 @@ type Flag struct {
 }
 
 type Registry struct {
-	mu            sync.RWMutex
-	flags         map[string]*Flag
-	overrides     map[string]bool
+	mu             sync.RWMutex
+	flags          map[string]*Flag
+	overrides      map[string]bool
 	stageOverrides map[string]Stage
 }
 
@@ -331,6 +331,11 @@ func StageOverride(name string) (Stage, bool) {
 
 func init() {
 	RegisterFlags(
+		Flag{
+			Name:        "safe-image-decoder",
+			Description: "Decode and re-encode prompt/tool images to strip EXIF/metadata and normalize JPEG orientation",
+			Stage:       Experimental,
+		},
 		Flag{
 			Name:        "exec-policy",
 			Description: "Enable declarative command execution policy (.covo-agent-policy.yaml)",

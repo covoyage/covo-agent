@@ -255,9 +255,115 @@ func (e *EnhancedContextEngine) compress(ctx context.Context, msgs []agentcore.M
 	// recent messages. This creates a clear seam so the model knows where
 	// the compacted history ends and live context begins.
 	result = e.insertBoundaryAfterSummary(result)
+	result = e.preserveProjectContext(msgs, result)
 	result = e.preserveImages(msgs, result)
 
 	return result, cut, nil
+}
+
+const maxCarryoverProjectContextBytes = 16000
+
+// preserveProjectContext restores active covo_project_context entries (latest
+// ACP host brief and bounded subdirectory instruction envelopes) immediately
+// after the compaction boundary so directory/host guidance survives compaction
+// without duplicate injection or breaking shrinkage invariants.
+func (e *EnhancedContextEngine) preserveProjectContext(before, after []agentcore.Message) []agentcore.Message {
+	insertIdx := -1
+	for i, m := range after {
+		if m.Type == agentcore.MessageTypeCustom && m.Metadata != nil && m.Metadata["boundary"] == true {
+			insertIdx = i + 1
+			break
+		}
+		if m.Type == agentcore.MessageTypeCompactionSummary && insertIdx < 0 {
+			insertIdx = i + 1
+		}
+	}
+	if insertIdx < 0 {
+		return after
+	}
+
+	hasHostInAfter := false
+	presentExternal := make(map[string]bool)
+	usedExternalBytes := 0
+	for _, m := range after {
+		if contextdata.IsACPHostMessage(m) {
+			hasHostInAfter = true
+			continue
+		}
+		if contextdata.IsMessage(m) && m.Name == contextdata.ProjectName {
+			if !presentExternal[m.Content] {
+				presentExternal[m.Content] = true
+				usedExternalBytes += len(m.Content)
+			}
+		}
+	}
+
+	var latestHost *agentcore.Message
+	if !hasHostInAfter {
+		for i := len(before) - 1; i >= 0; i-- {
+			if contextdata.IsACPHostMessage(before[i]) {
+				cp := before[i].Clone()
+				latestHost = &cp
+				break
+			}
+		}
+	}
+
+	seenInBefore := make(map[string]bool)
+	var reversedExternal []agentcore.Message
+	for i := len(before) - 1; i >= 0; i-- {
+		m := before[i]
+		if !contextdata.IsMessage(m) || m.Name != contextdata.ProjectName {
+			continue
+		}
+		if seenInBefore[m.Content] || presentExternal[m.Content] {
+			continue
+		}
+		seenInBefore[m.Content] = true
+		if usedExternalBytes+len(m.Content) > maxCarryoverProjectContextBytes {
+			continue
+		}
+		usedExternalBytes += len(m.Content)
+		reversedExternal = append(reversedExternal, m.Clone())
+	}
+
+	var restored []agentcore.Message
+	if latestHost != nil {
+		restored = append(restored, *latestHost)
+	}
+	for i := len(reversedExternal) - 1; i >= 0; i-- {
+		restored = append(restored, reversedExternal[i])
+	}
+	if len(restored) == 0 {
+		return after
+	}
+
+	beforeTokens := agentcore.EstimateMessagesTokens(before)
+	baseAfterTokens := agentcore.EstimateMessagesTokens(after)
+	splice := func(items []agentcore.Message) []agentcore.Message {
+		out := make([]agentcore.Message, 0, len(after)+len(items))
+		out = append(out, after[:insertIdx]...)
+		out = append(out, items...)
+		out = append(out, after[insertIdx:]...)
+		return out
+	}
+
+	candidate := splice(restored)
+	if baseAfterTokens < beforeTokens {
+		for len(restored) > 0 && agentcore.EstimateMessagesTokens(candidate) >= beforeTokens {
+			if latestHost != nil && len(restored) > 1 {
+				// Drop oldest subdirectory context before dropping the host brief.
+				restored = append(restored[:1], restored[2:]...)
+			} else {
+				restored = restored[1:]
+			}
+			if len(restored) == 0 {
+				return after
+			}
+			candidate = splice(restored)
+		}
+	}
+	return candidate
 }
 
 func (e *EnhancedContextEngine) enhanceSummaryMessages(msgs []agentcore.Message, focusTopic string) {

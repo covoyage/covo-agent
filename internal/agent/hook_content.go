@@ -58,6 +58,13 @@ func shellHookSpecFromConfig(entry map[string]any) (*ShellHookSpec, error) {
 	if timeout, ok := entry["timeout"].(float64); ok {
 		spec.Timeout = time.Duration(timeout) * time.Second
 	}
+	if onFailure, ok := entry["on_failure"].(string); ok && onFailure != "" {
+		spec.OnFailure = onFailure
+	} else if onFailure, ok := entry["onFailure"].(string); ok && onFailure != "" {
+		spec.OnFailure = onFailure
+	} else if onFailure, ok := entry["OnFailure"].(string); ok && onFailure != "" {
+		spec.OnFailure = onFailure
+	}
 	spec.Async, _ = entry["async"].(bool)
 	return spec, nil
 }
@@ -71,6 +78,9 @@ func hookConfigWithContent(entry map[string]any, paths json.RawMessage) map[stri
 
 func shellHookKey(spec *ShellHookSpec) string {
 	key := fmt.Sprintf("%s:%s:%s", spec.Event, spec.Matcher, spec.Command)
+	if spec.OnFailure == HookFailureBlock {
+		key += ":block"
+	}
 	if spec.contentKey != "" {
 		key += ":" + spec.contentKey
 	}

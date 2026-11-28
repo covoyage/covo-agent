@@ -46,24 +46,33 @@ type Recorder struct {
 	historyRevision int
 	historySession  string
 	historyHashes   [][sha256.Size]byte
+	budget          *BundleBudget
+	partialPayloads bool
+	budgetStopped   bool
 }
 
 // RecorderConfig holds configuration for creating a new Recorder.
 type RecorderConfig struct {
-	Provider  string
-	Model     string
-	SessionID string
-	CWD       string
-	Logger    *slog.Logger
-	// ParentID links this rollout to the rollout of the agent that spawned it.
-	ParentID string
-	Store    *Store
+	Provider        string
+	Model           string
+	SessionID       string
+	CWD             string
+	Logger          *slog.Logger
+	ParentID        string
+	Store           *Store
+	Budget          *BundleBudget
+	MaxPayloadBytes int64
+	MaxBundleBytes  int64
 }
 
 // NewRecorder creates a new Recorder that wraps the given provider.
 func NewRecorder(cfg RecorderConfig) *Recorder {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	budget := cfg.Budget
+	if budget == nil {
+		budget = NewBundleBudget(cfg.MaxPayloadBytes, cfg.MaxBundleBytes)
 	}
 	return &Recorder{
 		rollout: &Rollout{
@@ -80,8 +89,14 @@ func NewRecorder(cfg RecorderConfig) *Recorder {
 		provider:     cfg.Provider,
 		model:        cfg.Model,
 		store:        cfg.Store,
+		budget:       budget,
 		pendingSpace: make(chan struct{}),
 	}
+}
+
+// Budget returns the storage budget governing this recorder (and any children).
+func (r *Recorder) Budget() *BundleBudget {
+	return r.budget
 }
 
 // SetInner sets the inner provider to wrap. Must be called before any
@@ -130,6 +145,13 @@ func (r *Recorder) MarkComplete() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rollout.EndedAt = time.Now()
+	if r.partialPayloads || (r.budget != nil && r.budget.HasPartialPayloads()) {
+		if r.rollout.Metadata == nil {
+			r.rollout.Metadata = make(map[string]string)
+		}
+		r.rollout.Metadata["partial_payloads"] = "true"
+		r.rollout.Metadata["completion_status"] = "closed_with_partial_payloads"
+	}
 	if r.store != nil {
 		return r.appendEventLocked(journalEvent{Kind: "complete"})
 	}
@@ -156,7 +178,11 @@ func (r *Recorder) RecordSubagentEvent(kind, childID, childSession, message stri
 	if r.store != nil {
 		return r.appendEventLocked(journalEvent{Kind: "edge", Edge: &edge})
 	}
-	r.rollout.Edges = append(r.rollout.Edges, edge)
+	ev := journalEvent{Kind: "edge", Edge: &edge}
+	if !r.prepareBudgetedEventLocked(&ev) || ev.Edge == nil {
+		return nil
+	}
+	r.rollout.Edges = append(r.rollout.Edges, *ev.Edge)
 	return nil
 }
 
@@ -224,10 +250,26 @@ func (r *Recorder) RecordToolResultsBatch(results []agentcore.ToolResult) error 
 	if r.recordErr != nil {
 		return r.recordErr
 	}
-	for _, tr := range results {
-		setToolResult(&r.activeTurn.ToolCalls, tr.ToolCallID, tr.Result, tr.Err, tr.Duration)
+	snapshots := make([]ToolCallSnapshot, len(results))
+	for i, result := range results {
+		snapshots[i] = ToolCallSnapshot{ID: result.ToolCallID, Result: result.Result, Duration: result.Duration.Milliseconds()}
+		if result.Err != nil {
+			snapshots[i].Error = result.Err.Error()
+		}
+	}
+	ev := journalEvent{Kind: "results", Turn: r.activeTurn.Number, StartedAt: r.activeTurn.StartedAt, Results: snapshots}
+	if !r.prepareBudgetedEventLocked(&ev) {
+		return nil
+	}
+	for _, snap := range ev.Results {
+		var resultErr error
+		if snap.Error != "" {
+			resultErr = errors.New(snap.Error)
+		}
+		dur := time.Duration(snap.Duration) * time.Millisecond
+		setToolResult(&r.activeTurn.ToolCalls, snap.ID, snap.Result, resultErr, dur)
 		for i := range r.activeTurn.Interactions {
-			setToolResult(&r.activeTurn.Interactions[i].ToolCalls, tr.ToolCallID, tr.Result, tr.Err, tr.Duration)
+			setToolResult(&r.activeTurn.Interactions[i].ToolCalls, snap.ID, snap.Result, resultErr, dur)
 		}
 	}
 	return nil
@@ -462,6 +504,11 @@ func (r *Recorder) recordInteraction(ctx context.Context, req RequestSnapshot, r
 	if r.store != nil {
 		return r.appendEventLocked(journalEvent{Kind: "interaction", Turn: turn.Number, StartedAt: turn.StartedAt, Interaction: &inter})
 	}
+	ev := journalEvent{Kind: "interaction", Turn: turn.Number, StartedAt: turn.StartedAt, Interaction: &inter}
+	if !r.prepareBudgetedEventLocked(&ev) || ev.Interaction == nil {
+		return nil
+	}
+	inter = *ev.Interaction
 	target := &r.rollout.Turns[turn.Number-1]
 	target.Interactions = append(target.Interactions, inter)
 

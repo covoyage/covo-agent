@@ -40,6 +40,10 @@ type Options struct {
 	// Yolo bypasses dangerous-operation approval (same as --permission full).
 	Yolo bool
 
+	// Trust explicitly marks the current project trusted for executable project
+	// configuration (MCP servers, providers, env) and persists the grant.
+	Trust bool
+
 	// AddDir is extra workspace directories for this run.
 	AddDir []string
 

@@ -85,6 +85,11 @@ func (c *httpClient) notificationStream(ctx context.Context) (*http.Response, er
 		resp.Body.Close()
 		return nil, nil // GET streams are optional; POST responses can still carry notifications.
 	}
+	if resp.StatusCode == http.StatusNotFound && sessionID != "" {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, c.expireSession(sessionID, strings.TrimSpace(string(body)))
+	}
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		resp.Body.Close()
 		return nil, fmt.Errorf("MCP notification stream requires HTTP 200 text/event-stream, received HTTP %d", resp.StatusCode)
@@ -124,7 +129,7 @@ func (c *httpClient) startNotifications(connectCtx context.Context) error {
 					}
 					if !message.hasID() {
 						c.observeNotification(message.Method)
-						c.urls.observe(message.Method, message.Params)
+						c.urlRouter().observe(message.Method, message.Params)
 					} else if message.Method != "" {
 						// A GET stream provides no originating request association.
 						c.respondToServer(message, nil)
@@ -165,15 +170,17 @@ func (c *httpClient) ensureURLNotifications(ctx context.Context) error {
 	c.notificationMu.Lock()
 	defer c.notificationMu.Unlock()
 	c.mu.Lock()
-	started := c.streamCancel != nil
+	started := c.streamCancel != nil || c.notificationAttempted
 	c.mu.Unlock()
-	if started || c.notificationAttempted {
+	if started {
 		return nil
 	}
 	if err := c.startNotifications(ctx); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	c.notificationAttempted = true
+	c.mu.Unlock()
 	return nil
 }
 
@@ -194,10 +201,11 @@ func (c *stdioClient) respondToServer(message mcpInbound, call *mcpURLCall) {
 }
 
 func (c *httpClient) respondToServer(message mcpInbound, call *mcpURLCall) {
-	call, finish := c.urls.bindServerCall(message, call)
+	urls := c.urlRouter()
+	call, finish := urls.bindServerCall(message, call)
 	go func() {
 		defer finish()
-		data, err := c.urls.inbound(message, call)
+		data, err := urls.inbound(message, call)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err == nil {

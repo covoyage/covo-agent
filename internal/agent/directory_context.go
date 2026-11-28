@@ -31,12 +31,13 @@ type directoryDelivery struct {
 }
 
 type directoryContext struct {
-	mu      sync.Mutex
-	ca      *CovoAgent
-	scope   directoryContextScope
-	tracker *SubdirectoryHintTracker
-	pending map[string]instructionSource
-	active  map[*agentcore.ProviderRequest]directoryDelivery
+	mu       sync.Mutex
+	ca       *CovoAgent
+	scope    directoryContextScope
+	tracker  *SubdirectoryHintTracker
+	pending  map[string]instructionSource
+	observed map[string]agentcore.Message
+	active   map[*agentcore.ProviderRequest]directoryDelivery
 }
 
 func (d *directoryContext) currentScope() directoryContextScope {
@@ -59,6 +60,7 @@ func (d *directoryContext) syncScope() {
 	d.tracker = NewSubdirectoryHintTracker(scope.workDir)
 	d.tracker.canRead = d.checkRead
 	d.pending = make(map[string]instructionSource)
+	d.observed = make(map[string]agentcore.Message)
 	d.active = make(map[*agentcore.ProviderRequest]directoryDelivery)
 }
 
@@ -157,6 +159,26 @@ func (ca *CovoAgent) directoryHintsBeforeHook() agentcore.BeforeHook {
 		d.tracker.mu.Lock()
 		defer d.tracker.mu.Unlock()
 		dirs := d.tracker.extractDirectories(hc.ToolName, args)
+		if len(d.observed) > 0 && len(dirs) > 0 && ca.core != nil {
+			liveMessages := ca.core.State().Messages()
+			for _, dir := range dirs {
+				prev, wasObserved := d.observed[dir]
+				if !wasObserved {
+					continue
+				}
+				stillPresent := false
+				for _, m := range liveMessages {
+					if sameExternalContext(m, prev) {
+						stillPresent = true
+						break
+					}
+				}
+				if !stillPresent {
+					delete(d.observed, dir)
+					delete(d.tracker.loadedDirs, dir)
+				}
+			}
+		}
 		reviewPending := false
 		for _, dir := range dirs {
 			if source, ok := d.tracker.loadHintsForDirectory(dir); ok {
@@ -272,6 +294,7 @@ func (h *directoryContextHook) AfterModelCall(ctx context.Context, arc *agentcor
 	for dir, source := range d.pending {
 		for _, name := range delivery.names {
 			if source.info.Name == name {
+				d.observed[dir] = delivery.message
 				delete(d.pending, dir)
 			}
 		}

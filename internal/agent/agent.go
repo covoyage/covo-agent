@@ -144,6 +144,7 @@ type CovoAgent struct {
 	dreamingCancel           context.CancelFunc
 	workspaceOnly            bool // when true, file tools restricted to workspace directory
 	extraWorkspaceRoots      []string
+	trustedSkillRoots        []string
 	auxClient                *AuxiliaryClient
 	compressionSwitch        *compression.CompressionProviderSwitch
 	doomloopDetector         *doomloop.Detector
@@ -170,6 +171,7 @@ type CovoAgent struct {
 
 type CovoAgentConfig struct {
 	Mode             AgentMode
+	IsSubagent       bool
 	SubagentRole     string
 	Provider         agentcore.Provider
 	ProviderName     string
@@ -243,7 +245,8 @@ type CovoAgentConfig struct {
 
 	// ParentRolloutID links this agent's rollout to the rollout of the agent
 	// that spawned it. Only meaningful for subagents when COVO_ROLLOUT=true.
-	ParentRolloutID string
+	ParentRolloutID     string
+	ParentRolloutBudget *rollout.BundleBudget
 
 	// Surface selects prompt/tool presentation for this process (terminal,
 	// acp, gateway, exec). Empty defaults to terminal.
@@ -654,6 +657,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	// parent's (only meaningful when COVO_ROLLOUT=true).
 	var parentRolloutID string
 	var parentRecorder *rollout.Recorder
+	var parentRolloutBudget *rollout.BundleBudget
 
 	// Subagent view registry: powers the TUI's live subagent transcript views.
 	// Parents share theirs with children so the dashboard shows all generations.
@@ -723,6 +727,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 			childCfg := CovoAgentConfig{
 				SkillURLs:           append([]string(nil), cfg.SkillURLs...),
 				Mode:                childMode,
+				IsSubagent:          true,
 				SubagentRole:        childRole,
 				Provider:            childProvider,
 				ProviderName:        providerName,
@@ -756,7 +761,8 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				SkillConfigSet:           cfg.SkillConfigSet,
 				// Link the child's rollout to the parent agent's rollout when
 				// rollout tracing is enabled.
-				ParentRolloutID: parentRolloutID,
+				ParentRolloutID:     parentRolloutID,
+				ParentRolloutBudget: parentRolloutBudget,
 			}
 			if cfg.MCPServers != nil {
 				childCfg.MCPServers = make(map[string]agenttools.MCPConfig, len(cfg.MCPServers))
@@ -1090,10 +1096,13 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	}
 
 	// Build and apply provider middleware chain (outermost first)
-	ca.setupProviderChain(&cfg)
+	if err := ca.setupProviderChain(&cfg); err != nil {
+		return nil, err
+	}
 	if ca.rolloutRecorder != nil {
 		parentRolloutID = ca.rolloutRecorder.ID()
 		parentRecorder = ca.rolloutRecorder
+		parentRolloutBudget = ca.rolloutRecorder.Budget()
 	}
 
 	agentCfg := ca.buildAgentConfig(cfg)
@@ -1197,7 +1206,7 @@ func (ca *CovoAgent) invokeForReview(ctx context.Context, systemPrompt, userProm
 // setupProviderChain applies the full provider middleware stack and wraps
 // the result in a CompressionProviderSwitch. Called by both NewCovoAgent
 // and Rebuild to ensure the provider chain is consistent after a rebuild.
-func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
+func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) error {
 	var mws []ProviderMiddleware
 	if ca.requestObserver == nil {
 		ca.requestObserver = newRequestObserver(lifecycle.Global(), cfg.Logger, cfg.ProviderName, ca.sessionMgr.CurrentID)
@@ -1242,6 +1251,17 @@ func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
 	// NewCovoAgent/Rebuild) — setupProviderChain runs before that client is
 	// built, so its recorder cannot be set here.
 	if envBool("COVO_ROLLOUT", false) {
+		budget := cfg.ParentRolloutBudget
+		if budget == nil && ca.rolloutRecorder != nil {
+			budget = ca.rolloutRecorder.Budget()
+		}
+		if budget == nil {
+			var err error
+			budget, err = rollout.ParseBundleBudgetFromEnv()
+			if err != nil {
+				return err
+			}
+		}
 		ca.rolloutRecorder = rollout.NewRecorder(rollout.RecorderConfig{
 			Provider:  cfg.ProviderName,
 			Model:     cfg.Model,
@@ -1250,10 +1270,12 @@ func (ca *CovoAgent) setupProviderChain(cfg *CovoAgentConfig) {
 			Logger:    cfg.Logger,
 			ParentID:  cfg.ParentRolloutID,
 			Store:     ca.rolloutStore,
+			Budget:    budget,
 		})
 		ca.rolloutRecorder.SetInner(cfg.Provider)
 		cfg.Provider = ca.rolloutRecorder
 	}
+	return nil
 }
 
 // wrapContextEngine wraps the agentcore core's context engine in the
@@ -1442,16 +1464,21 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 		return ca.auxClient.DescribeImage(ctx, prompt, mediaType, dataURL)
 	}, agenttools.BrowserOptions{ProfileDir: os.Getenv("BROWSER_PROFILE_DIR")})
 
+	covoSkillsDir := filepath.Join(cfg.HomeDir, "skills")
 	pluginRoots := plugin.DiscoverHome(cfg.HomeDir).SkillRoots()
 	skillExtra := append(append([]string{}, cfg.SkillExtraDirs...), pluginRoots...)
-	skillPaths := skillLoadPaths(cfg.HomeDir+"/skills", cfg.WorkingDir, skillExtra)
+	skillPaths := skillLoadPathsForWorkspace(covoSkillsDir, cfg.WorkingDir, cfg.ExtraWorkspaceRoots, cfg.WorkspaceOnly, skillExtra)
+	trustedSkillRoots := append([]string{covoSkillsDir}, skillExtra...)
 	if len(cfg.SkillURLs) > 0 {
-		syncer := evolution.NewSkillURLSyncer(
-			evolution.UrlSkillCacheDefault(cfg.HomeDir), logger)
+		urlCacheDir := evolution.UrlSkillCacheDefault(cfg.HomeDir)
+		trustedSkillRoots = append(trustedSkillRoots, urlCacheDir)
+		syncer := evolution.NewSkillURLSyncer(urlCacheDir, logger)
 		skillPaths = append(skillPaths, syncer.Sync(cfg.SkillURLs)...)
 	}
+	ca.trustedSkillRoots = trustedSkillRoots
 	if ca.skillMgr != nil {
 		ca.skillMgr.SetExtraRoots(skillPaths)
+		ca.skillMgr.SetReadCheck(ca.checkSkillRead)
 	}
 	loadedSkills, skillDiags, _ := skill.Load(skillPaths...)
 	for _, d := range skillDiags {
@@ -1459,9 +1486,14 @@ func (ca *CovoAgent) buildAgentConfig(cfg CovoAgentConfig) agentcore.Config {
 	}
 	ca.loadedSkills = loadedSkills
 	ca.skillDiags = skillDiags
-	loadedSkills = filterLoadedSkills(loadedSkills, cfg.SkillDisabled, runtime.GOOS)
+	loadedSkills = filterLoadedSkillsWithPolicy(loadedSkills, cfg.SkillDisabled, runtime.GOOS, ca.checkSkillRead)
 
 	skillExt := agentcore.NewSkillExtension(loadedSkills, nil)
+	if guarded, ok := any(skillExt).(interface{ SetReadCheck(func(skill.Skill) error) }); ok {
+		guarded.SetReadCheck(func(item skill.Skill) error {
+			return ca.checkSkillRead(item.FilePath)
+		})
+	}
 
 	evolutionExt := evolution.NewEvolutionExtension(ca.memory, ca.skillMgr, ca.bundleMgr, ca.skillUsage, func() string { return ca.sessionMgr.CurrentID() })
 	evolutionExt.SetWorkshopStore(ca.workshopStore)
@@ -1760,6 +1792,10 @@ func splitAndTrim(s string) []string {
 	return result
 }
 
+func (ca *CovoAgent) isSubagent() bool {
+	return ca.baseCfg.IsSubagent || ca.baseCfg.ParentRolloutID != "" || strings.TrimSpace(ca.baseCfg.SubagentRole) != ""
+}
+
 func (ca *CovoAgent) Close() {
 	if ca.afterWriteUnsubscribe != nil {
 		ca.afterWriteUnsubscribe()
@@ -1776,10 +1812,15 @@ func (ca *CovoAgent) Close() {
 		ca.trajectory.Save(false)
 	}
 
-	// Fire post-session curator pipeline: background review, skill extraction,
-	// and nudge evaluation. Runs async internally; does not block Close().
-	if ca.curator != nil {
-		ca.curator.OnSessionEnd(trajectoryToMaps(ca.Trajectory().Snapshot()), ca.auxLLMCall())
+	// Fire root-session-only SessionEnd shell hooks and curator pipeline.
+	// Child subagent shutdowns must not emit SessionEnd while the parent is active.
+	if !ca.isSubagent() {
+		if ca.shellHooks != nil && ca.shellHooks.HasEvent("SessionEnd") {
+			ca.shellHooks.Invoke("SessionEnd", ca.hookEventBase("SessionEnd"))
+		}
+		if ca.curator != nil {
+			ca.curator.OnSessionEnd(trajectoryToMaps(ca.Trajectory().Snapshot()), ca.auxLLMCall())
+		}
 	}
 
 	if ca.curatorCancel != nil {
@@ -2105,7 +2146,9 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 
 	// Re-apply the full provider middleware chain + compression switch
 	// so the rebuilt agent has the same provider stack as NewCovoAgent.
-	ca.setupProviderChain(&cfg)
+	if err := ca.setupProviderChain(&cfg); err != nil {
+		return err
+	}
 
 	if ca.core != nil {
 		ca.core.Close()

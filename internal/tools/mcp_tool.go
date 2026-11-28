@@ -220,6 +220,7 @@ func (s *MCPStore) discoverySnapshot() ([]toolSearchDefinition, error) {
 				ToolDefinition: agentcore.ToolDefinition{Name: MCPToolName(name, tool.Name), Description: tool.Description, Parameters: tool.InputSchema},
 				RetrievalTerms: []string{name, tool.Name},
 				Source:         &toolSearchSource{Server: name, Tool: tool.Name, Connection: server.discoveryID, Revision: server.catalogRevision},
+				Annotations:    tool.Annotations.clone(),
 			})
 		}
 		encoded, err := json.Marshal(definitions)
@@ -249,18 +250,59 @@ type mcpServerConfig struct {
 	Timeout int
 }
 
+// MCPToolAnnotations holds standard MCP tool behavior hints from tools/list.
+type MCPToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
+// IsReadOnly gives readOnlyHint: true precedence over destructiveHint and
+// openWorldHint, matching MCP annotation semantics for automatic modes.
+func (a *MCPToolAnnotations) IsReadOnly() bool {
+	return a != nil && a.ReadOnlyHint != nil && *a.ReadOnlyHint
+}
+
+func (a *MCPToolAnnotations) clone() *MCPToolAnnotations {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	if a.ReadOnlyHint != nil {
+		v := *a.ReadOnlyHint
+		cp.ReadOnlyHint = &v
+	}
+	if a.DestructiveHint != nil {
+		v := *a.DestructiveHint
+		cp.DestructiveHint = &v
+	}
+	if a.IdempotentHint != nil {
+		v := *a.IdempotentHint
+		cp.IdempotentHint = &v
+	}
+	if a.OpenWorldHint != nil {
+		v := *a.OpenWorldHint
+		cp.OpenWorldHint = &v
+	}
+	return &cp
+}
+
 type mcpToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema map[string]any      `json:"input_schema"`
+	Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
 }
 
 func (definition *mcpToolDef) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Name         string         `json:"name"`
-		Description  string         `json:"description"`
-		InputSchema  map[string]any `json:"inputSchema"`
-		LegacySchema map[string]any `json:"input_schema"`
+		Name         string              `json:"name"`
+		Description  string              `json:"description"`
+		InputSchema  map[string]any      `json:"inputSchema"`
+		LegacySchema map[string]any      `json:"input_schema"`
+		Annotations  *MCPToolAnnotations `json:"annotations"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -270,7 +312,12 @@ func (definition *mcpToolDef) UnmarshalJSON(data []byte) error {
 	if wire.InputSchema == nil {
 		wire.InputSchema = wire.LegacySchema
 	}
-	*definition = mcpToolDef{Name: wire.Name, Description: wire.Description, InputSchema: wire.InputSchema}
+	*definition = mcpToolDef{
+		Name:        wire.Name,
+		Description: wire.Description,
+		InputSchema: wire.InputSchema,
+		Annotations: wire.Annotations,
+	}
 	return nil
 }
 
@@ -299,17 +346,34 @@ type httpClient struct {
 	endpoint              string
 	httpCli               *http.Client
 	sessionID             string
+	managedSession        bool
 	mu                    sync.Mutex
+	reconnectMu           sync.Mutex
 	nextID                int64
 	closeMu               sync.Mutex
 	closed                bool
+	sessionExpired        bool
+	sessionCtx            context.Context
+	sessionCancel         context.CancelFunc
+	deletedSessions       map[string]bool
 	headers               map[string]string
 	toolListRevision      atomic.Uint64
 	streamCancel          context.CancelFunc
 	protocolVersion       string
-	urls                  mcpURLRouter
+	urls                  *mcpURLRouter
 	notificationMu        sync.Mutex
 	notificationAttempted bool
+}
+
+type mcpHTTPSessionExpiredError struct {
+	detail string
+}
+
+func (e *mcpHTTPSessionExpiredError) Error() string {
+	if e.detail != "" {
+		return "MCP HTTP session expired (HTTP 404): " + e.detail
+	}
+	return "MCP HTTP session expired (HTTP 404)"
 }
 
 type rpcRequest struct {
@@ -668,10 +732,15 @@ func (c *stdioClient) Close() {
 // --- HTTP MCP Client ---
 
 func newHTTPClient(ctx context.Context, endpoint string, headers map[string]string) (*httpClient, error) {
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	c := &httpClient{
-		endpoint: strings.TrimRight(endpoint, "/"),
-		httpCli:  &http.Client{Timeout: 120 * time.Second},
-		headers:  headers,
+		endpoint:        strings.TrimRight(endpoint, "/"),
+		httpCli:         &http.Client{Timeout: 120 * time.Second},
+		headers:         headers,
+		sessionCtx:      sessionCtx,
+		sessionCancel:   sessionCancel,
+		deletedSessions: make(map[string]bool),
+		urls:            &mcpURLRouter{},
 	}
 	if err := c.initialize(ctx); err != nil {
 		c.Close()
@@ -680,7 +749,170 @@ func newHTTPClient(ctx context.Context, endpoint string, headers map[string]stri
 	return c, nil
 }
 
-func (c *httpClient) initialize(ctx context.Context) error {
+func (c *httpClient) urlRouter() *mcpURLRouter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.urls == nil {
+		c.urls = &mcpURLRouter{}
+	}
+	return c.urls
+}
+
+func (c *httpClient) activeSessionContextLocked() context.Context {
+	if c.sessionCtx == nil {
+		c.sessionCtx, c.sessionCancel = context.WithCancel(context.Background())
+	}
+	return c.sessionCtx
+}
+
+func (c *httpClient) deleteSessionOnce(sid, proto string) {
+	if sid == "" || c.httpCli == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.deletedSessions == nil {
+		c.deletedSessions = make(map[string]bool)
+	}
+	if c.deletedSessions[sid] {
+		c.mu.Unlock()
+		return
+	}
+	c.deletedSessions[sid] = true
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Mcp-Session-Id", sid)
+	if proto != "" {
+		req.Header.Set("Mcp-Protocol-Version", proto)
+	}
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.httpCli.Do(req)
+	if err == nil && resp != nil {
+		resp.Body.Close()
+	}
+}
+
+func (c *httpClient) expireSession(expiredSID, detail string) error {
+	var oldURLs *mcpURLRouter
+	expired := false
+	c.mu.Lock()
+	if !c.closed && expiredSID != "" && c.sessionID == expiredSID {
+		if c.deletedSessions == nil {
+			c.deletedSessions = make(map[string]bool)
+		}
+		c.deletedSessions[expiredSID] = true
+		c.sessionID = ""
+		c.managedSession = false
+		c.protocolVersion = ""
+		c.sessionExpired = true
+		c.notificationAttempted = false
+		if c.streamCancel != nil {
+			c.streamCancel()
+			c.streamCancel = nil
+		}
+		if c.sessionCancel != nil {
+			c.sessionCancel()
+		}
+		c.sessionCtx, c.sessionCancel = context.WithCancel(context.Background())
+		oldURLs = c.urls
+		c.urls = &mcpURLRouter{}
+		c.toolListRevision.Add(1)
+		expired = true
+	}
+	c.mu.Unlock()
+	if oldURLs != nil {
+		oldURLs.close()
+	}
+	if expired || expiredSID != "" {
+		return &mcpHTTPSessionExpiredError{detail: detail}
+	}
+	return fmt.Errorf("HTTP 404: %s", detail)
+}
+
+func (c *httpClient) reconnectIfExpired(ctx context.Context) (bool, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false, fmt.Errorf("client is closed")
+	}
+	needReconnect := c.sessionExpired
+	c.mu.Unlock()
+	if !needReconnect {
+		return false, nil
+	}
+
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false, fmt.Errorf("client is closed")
+	}
+	if !c.sessionExpired {
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.mu.Unlock()
+
+	if err := c.initialize(ctx); err != nil {
+		return false, err
+	}
+	c.mu.Lock()
+	if c.closed {
+		abandonedSID := ""
+		proto := c.protocolVersion
+		if c.managedSession {
+			abandonedSID = c.sessionID
+		}
+		c.sessionID = ""
+		c.managedSession = false
+		c.mu.Unlock()
+		c.deleteSessionOnce(abandonedSID, proto)
+		return false, fmt.Errorf("client is closed")
+	}
+	c.sessionExpired = false
+	c.mu.Unlock()
+	return true, nil
+}
+
+func (c *httpClient) initialize(ctx context.Context) (initErr error) {
+	var assignedSID, assignedProto string
+	defer func() {
+		if initErr == nil {
+			return
+		}
+		c.mu.Lock()
+		if assignedSID == "" && c.managedSession {
+			assignedSID = c.sessionID
+		}
+		if assignedProto == "" {
+			assignedProto = c.protocolVersion
+		}
+		if assignedSID != "" && c.sessionID == assignedSID {
+			c.sessionID = ""
+			c.managedSession = false
+			if !c.closed {
+				c.sessionExpired = true
+			}
+		}
+		if c.streamCancel != nil {
+			c.streamCancel()
+			c.streamCancel = nil
+		}
+		c.mu.Unlock()
+		if assignedSID != "" {
+			c.deleteSessionOnce(assignedSID, assignedProto)
+		}
+	}()
+
 	params := map[string]any{
 		"protocolVersion": "2025-11-25",
 		"capabilities":    mcpURLCapabilities(),
@@ -690,6 +922,11 @@ func (c *httpClient) initialize(ctx context.Context) error {
 		},
 	}
 	result, err := c.call(ctx, "initialize", params)
+	c.mu.Lock()
+	if c.managedSession {
+		assignedSID = c.sessionID
+	}
+	c.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
@@ -704,10 +941,20 @@ func (c *httpClient) initialize(ctx context.Context) error {
 	if err := json.Unmarshal(result, &initResult); err != nil {
 		return fmt.Errorf("parse initialize result: %w", err)
 	}
+	assignedProto = initResult.ProtocolVersion
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return fmt.Errorf("client is closed")
+	}
 	c.protocolVersion = initResult.ProtocolVersion
+	urls := c.urls
+	if urls == nil {
+		urls = &mcpURLRouter{}
+		c.urls = urls
+	}
 	c.mu.Unlock()
-	c.urls.negotiatedVersion(initResult.ProtocolVersion)
+	urls.negotiatedVersion(initResult.ProtocolVersion)
 	if err := c.sendHTTPNotification(ctx, "notifications/initialized", nil); err != nil {
 		return fmt.Errorf("notify initialized: %w", err)
 	}
@@ -718,23 +965,39 @@ func (c *httpClient) initialize(ctx context.Context) error {
 }
 
 func (c *httpClient) ListTools(ctx context.Context) ([]mcpToolDef, error) {
-	return listMCPTools(ctx, c.call)
+	recovered, err := c.reconnectIfExpired(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tools, err := listMCPTools(ctx, c.call)
+	var expiredErr *mcpHTTPSessionExpiredError
+	if err != nil && !recovered && errors.As(err, &expiredErr) {
+		if _, recErr := c.reconnectIfExpired(ctx); recErr != nil {
+			return nil, recErr
+		}
+		return listMCPTools(ctx, c.call)
+	}
+	return tools, err
 }
 
 func (c *httpClient) ToolListRevision() uint64 { return c.toolListRevision.Load() }
 
 func (c *httpClient) CallTool(ctx context.Context, name string, args map[string]any) (json.RawMessage, error) {
+	if _, err := c.reconnectIfExpired(ctx); err != nil {
+		return nil, err
+	}
 	callbacks, _ := ctx.Value(mcpURLContextKey{}).(mcpURLCallbacks)
 	if callbacks.request != nil {
 		if err := c.ensureURLNotifications(ctx); err != nil {
 			return nil, err
 		}
 	}
+	urls := c.urlRouter()
 	result, err := c.call(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	})
-	return result, c.urls.required(ctx, err)
+	return result, urls.required(ctx, err)
 }
 
 func (c *httpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -746,14 +1009,35 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 		c.mu.Unlock()
 		return nil, fmt.Errorf("client is closed")
 	}
+	if c.sessionExpired && method != "initialize" {
+		c.mu.Unlock()
+		return nil, &mcpHTTPSessionExpiredError{detail: "session awaiting recovery"}
+	}
 	c.nextID++
 	id := c.nextID
 	sessionID := c.sessionID
 	protocolVersion := c.protocolVersion
+	if method == "initialize" {
+		sessionID = ""
+		protocolVersion = ""
+	}
+	reqSessionCtx := c.activeSessionContextLocked()
+	if c.urls == nil {
+		c.urls = &mcpURLRouter{}
+	}
+	urls := c.urls
 	c.mu.Unlock()
+
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	stopSessionWatch := context.AfterFunc(reqSessionCtx, cancelReq)
+	defer func() {
+		stopSessionWatch()
+		cancelReq()
+	}()
+
 	var origin *mcpURLCall
 	if method == "tools/call" {
-		call, finish := c.urls.begin(ctx, id)
+		call, finish := urls.begin(reqCtx, id)
 		origin = call
 		defer finish()
 	}
@@ -768,7 +1052,7 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 		return nil, fmt.Errorf("marshal: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.endpoint, bytes.NewReader(reqBody))
+	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", c.endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -786,6 +1070,9 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 
 	resp, err := c.httpCli.Do(httpReq)
 	if err != nil {
+		if reqSessionCtx.Err() != nil && ctx.Err() == nil {
+			return nil, &mcpHTTPSessionExpiredError{detail: "in-flight request aborted after session expired"}
+		}
 		if (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) && method != "initialize" {
 			c.notifyCancellation(id)
 		}
@@ -793,13 +1080,21 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound && sessionID != "" && method != "initialize" {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, c.expireSession(sessionID, strings.TrimSpace(string(body)))
+	}
+
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		if sessionID != "" && sid != sessionID {
-			c.urls.close()
+			urls.close()
 			return nil, fmt.Errorf("MCP response changed the bound session")
 		}
 		c.mu.Lock()
 		c.sessionID = sid
+		if method == "initialize" {
+			c.managedSession = true
+		}
 		c.mu.Unlock()
 	}
 	if resp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -814,7 +1109,7 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 					c.respondToServer(inbound, origin)
 				} else {
 					c.observeNotification(inbound.Method)
-					c.urls.observe(inbound.Method, inbound.Params)
+					urls.observe(inbound.Method, inbound.Params)
 				}
 				return false, nil
 			}
@@ -832,6 +1127,9 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 			return false, nil
 		})
 		if err != nil {
+			if reqSessionCtx.Err() != nil && ctx.Err() == nil {
+				return nil, &mcpHTTPSessionExpiredError{detail: "in-flight stream aborted after session expired"}
+			}
 			if method != "initialize" && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) {
 				c.notifyCancellation(id)
 			}
@@ -854,6 +1152,9 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if reqSessionCtx.Err() != nil && ctx.Err() == nil {
+			return nil, &mcpHTTPSessionExpiredError{detail: "in-flight read aborted after session expired"}
+		}
 		if (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) && method != "initialize" {
 			c.notifyCancellation(id)
 		}
@@ -885,11 +1186,26 @@ func (c *httpClient) Close() {
 	defer c.closeMu.Unlock()
 	c.mu.Lock()
 	c.closed = true
+	sid := ""
+	if c.managedSession {
+		sid = c.sessionID
+	}
+	proto := c.protocolVersion
+	c.sessionID = ""
+	c.managedSession = false
 	if c.streamCancel != nil {
 		c.streamCancel()
+		c.streamCancel = nil
 	}
+	if c.sessionCancel != nil {
+		c.sessionCancel()
+	}
+	urls := c.urls
 	c.mu.Unlock()
-	c.urls.close()
+	if urls != nil {
+		urls.close()
+	}
+	c.deleteSessionOnce(sid, proto)
 }
 
 func (c *httpClient) notifyCancellation(id int64) {
@@ -932,6 +1248,10 @@ func (c *httpClient) postHTTPMessage(ctx context.Context, data []byte) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound && sessionID != "" {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return c.expireSession(sessionID, strings.TrimSpace(string(body)))
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("MCP client message: HTTP %d", resp.StatusCode)
 	}

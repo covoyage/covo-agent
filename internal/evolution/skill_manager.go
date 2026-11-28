@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -50,9 +51,11 @@ type SkillFrontmatter struct {
 }
 
 type SkillManager struct {
+	mu         sync.RWMutex
 	skillsDir  string
 	usage      *SkillUsageTracker
 	extraRoots []string
+	readCheck  func(string) error
 }
 
 func NewSkillManager(skillsDir string, usage *SkillUsageTracker) *SkillManager {
@@ -65,7 +68,61 @@ func NewSkillManager(skillsDir string, usage *SkillUsageTracker) *SkillManager {
 // SetExtraRoots sets additional skill roots searched before skillsDir
 // (first match wins). Writes still target skillsDir only.
 func (sm *SkillManager) SetExtraRoots(roots []string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
 	sm.extraRoots = append([]string(nil), roots...)
+}
+
+// SetReadCheck installs a host filesystem permission check enforced when
+// discovering, resolving, or reading skills and scripts.
+func (sm *SkillManager) SetReadCheck(fn func(string) error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.readCheck = fn
+}
+
+func (sm *SkillManager) checkRead(path string) error {
+	sm.mu.RLock()
+	fn := sm.readCheck
+	sm.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(path)
+}
+
+func withinSkillRoot(targetPath, root string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return err
+	}
+	if realTarget != realRoot && !strings.HasPrefix(realTarget, realRoot+string(filepath.Separator)) {
+		return fmt.Errorf("skill path %q escapes skill root %q", targetPath, root)
+	}
+	return nil
+}
+
+func (sm *SkillManager) validateSkillAccess(skillDir, root string) error {
+	if err := withinSkillRoot(skillDir, root); err != nil {
+		return err
+	}
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := withinSkillRoot(skillFile, root); err != nil {
+		return err
+	}
+	return sm.checkRead(skillFile)
 }
 
 func (sm *SkillManager) Init() error {
@@ -199,6 +256,9 @@ func (sm *SkillManager) Read(name string) (string, error) {
 		return "", err
 	}
 	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := sm.checkRead(skillFile); err != nil {
+		return "", fmt.Errorf("skill %q cannot be read: %w", name, err)
+	}
 	data, err := os.ReadFile(skillFile)
 	if err != nil {
 		return "", fmt.Errorf("skill %q not found: %w", name, err)
@@ -209,7 +269,10 @@ func (sm *SkillManager) Read(name string) (string, error) {
 // lookupRoots returns extra roots first (workspace / ecosystems), then the
 // managed skillsDir. First match wins, matching skill.Load.
 func (sm *SkillManager) lookupRoots() []string {
-	roots := make([]string, 0, 1+len(sm.extraRoots))
+	sm.mu.RLock()
+	extra := append([]string(nil), sm.extraRoots...)
+	sm.mu.RUnlock()
+	roots := make([]string, 0, 1+len(extra))
 	seen := map[string]bool{}
 	add := func(root string) {
 		root = strings.TrimSpace(root)
@@ -219,16 +282,25 @@ func (sm *SkillManager) lookupRoots() []string {
 		seen[root] = true
 		roots = append(roots, root)
 	}
-	for _, root := range sm.extraRoots {
+	for _, root := range extra {
 		add(root)
 	}
 	add(sm.skillsDir)
 	return roots
 }
 
+func skillCandidateExists(skillDir string) bool {
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if _, err := os.Lstat(skillFile); err == nil {
+		return true
+	}
+	_, err := os.Stat(skillFile)
+	return err == nil
+}
+
 func findSkillDirInRoot(root, name string) string {
 	flat := filepath.Join(root, name)
-	if _, err := os.Stat(filepath.Join(flat, "SKILL.md")); err == nil {
+	if skillCandidateExists(flat) {
 		return flat
 	}
 	entries, err := os.ReadDir(root)
@@ -240,20 +312,23 @@ func findSkillDirInRoot(root, name string) string {
 			continue
 		}
 		cand := filepath.Join(root, e.Name(), name)
-		if _, err := os.Stat(filepath.Join(cand, "SKILL.md")); err == nil {
+		if skillCandidateExists(cand) {
 			return cand
 		}
 	}
 	return ""
 }
 
-func (sm *SkillManager) resolveSkillDir(name string) string {
+func (sm *SkillManager) resolveSkillDir(name string) (string, error) {
 	for _, root := range sm.lookupRoots() {
 		if dir := findSkillDirInRoot(root, name); dir != "" {
-			return dir
+			if err := sm.validateSkillAccess(dir, root); err != nil {
+				return "", fmt.Errorf("skill %q blocked: %w", name, err)
+			}
+			return dir, nil
 		}
 	}
-	return filepath.Join(sm.skillsDir, name)
+	return filepath.Join(sm.skillsDir, name), nil
 }
 
 func (sm *SkillManager) resolveSkillDirForRead(idOrName string) (string, error) {
@@ -267,7 +342,10 @@ func (sm *SkillManager) resolveSkillDirForRead(idOrName string) (string, error) 
 		}
 		for _, root := range sm.lookupRoots() {
 			dir := filepath.Join(root, category, name)
-			if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err == nil {
+			if skillCandidateExists(dir) {
+				if err := sm.validateSkillAccess(dir, root); err != nil {
+					return "", fmt.Errorf("skill %q blocked: %w", idOrName, err)
+				}
 				return dir, nil
 			}
 		}
@@ -277,7 +355,7 @@ func (sm *SkillManager) resolveSkillDirForRead(idOrName string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return sm.resolveSkillDir(name), nil
+	return sm.resolveSkillDir(name)
 }
 
 func (sm *SkillManager) ReadPreprocessed(name string, cfg PreprocessConfig) (string, error) {
@@ -579,19 +657,25 @@ func (sm *SkillManager) List() ([]SkillInfo, error) {
 			catDir := filepath.Join(root, e.Name())
 
 			// Check if this entry itself has a SKILL.md (flat skill)
-			if _, err := os.Stat(filepath.Join(catDir, "SKILL.md")); err == nil {
+			if skillCandidateExists(catDir) {
 				if seen[e.Name()] {
+					continue
+				}
+				seen[e.Name()] = true
+				if err := sm.validateSkillAccess(catDir, root); err != nil {
 					continue
 				}
 				info, loadErr := sm.loadSkillInfoFromDir(catDir, "", e.Name())
 				if loadErr == nil {
-					seen[e.Name()] = true
 					result = append(result, info)
 				}
 				continue
 			}
 
 			// Otherwise, treat as category dir with nested skills
+			if err := withinSkillRoot(catDir, root); err != nil {
+				continue
+			}
 			catEntries, readErr := os.ReadDir(catDir)
 			if readErr != nil {
 				continue
@@ -601,17 +685,20 @@ func (sm *SkillManager) List() ([]SkillInfo, error) {
 					continue
 				}
 				skillDir := filepath.Join(catDir, ce.Name())
-				if _, statErr := os.Stat(filepath.Join(skillDir, "SKILL.md")); statErr != nil {
+				if !skillCandidateExists(skillDir) {
 					continue
 				}
 				if seen[ce.Name()] {
+					continue
+				}
+				seen[ce.Name()] = true
+				if err := sm.validateSkillAccess(skillDir, root); err != nil {
 					continue
 				}
 				info, loadErr := sm.loadSkillInfoFromDir(skillDir, e.Name(), ce.Name())
 				if loadErr != nil {
 					continue
 				}
-				seen[ce.Name()] = true
 				result = append(result, info)
 			}
 		}

@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -226,5 +227,38 @@ func TestProcessPipeKillWhileInputIsBlocked(t *testing.T) {
 	}
 	if result := store.Wait(session.ID, 5); result["status"] != "exited" {
 		t.Fatalf("kill did not finalize output drain: %+v", result)
+	}
+}
+
+func TestProcessWaitContextCancelsPromptlyAndPollReportsDraining(t *testing.T) {
+	store := NewProcessStore()
+	session := &ProcessSession{
+		ID:        "draining",
+		Command:   "sleep 60",
+		startedAt: time.Now(),
+		output:    outputcapture.New(maxOutputChars),
+		waitDone:  make(chan struct{}),
+		exited:    true,
+		exitCode:  0,
+	}
+	session.output.Write([]byte("partial line\n"))
+	store.running[session.ID] = session
+
+	// While exited && !outputDone, Poll explicitly marks draining=true.
+	polled := store.Poll(session.ID)
+	if polled["status"] != "exited" || polled["draining"] != true || polled["output_complete"] != false {
+		t.Fatalf("expected draining poll status, got %+v", polled)
+	}
+
+	// WaitContext unblocks immediately when ctx cancels rather than sleeping for the 30s timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	start := time.Now()
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	res, err := store.WaitContext(ctx, session.ID, 30)
+	if err != context.Canceled || res["status"] != "cancelled" || time.Since(start) > time.Second {
+		t.Fatalf("WaitContext did not cancel promptly: res=%+v err=%v elapsed=%v", res, err, time.Since(start))
 	}
 }

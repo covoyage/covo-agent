@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -231,7 +232,7 @@ func (s *interactiveSession) buildChatApp(slashSuggestions, atSuggestions []core
 				loadUIBus().PrintSystem(i18n.T("system.btw_cancelled"))
 				return
 			}
-			if s.interruptCurrentRun() {
+			if s.handleUserInterrupt() {
 				loadUIBus().PrintSystem(i18n.T("system.interrupted"))
 			}
 		},
@@ -281,6 +282,11 @@ func newWorkspaceFileBrowser(trigger, workingDir string) *agentui.FilePathBrowse
 	return browser
 }
 
+type pendingPastedImage struct {
+	path      string
+	ownedTemp bool
+}
+
 // handleImagePaste reads an image from the clipboard and injects a reference
 // into the editor.
 func (s *interactiveSession) handleImagePaste() {
@@ -291,12 +297,16 @@ func (s *interactiveSession) handleImagePaste() {
 		}
 		return
 	}
-	_ = s.attachImage(path, "")
+	_ = s.attachImageOwned(path, "", true)
 }
 
 func (s *interactiveSession) attachImage(path, message string) error {
+	return s.attachImageOwned(path, message, false)
+}
+
+func (s *interactiveSession) attachImageOwned(path, message string, ownedTemp bool) error {
 	name := filepath.Base(path)
-	s.pendingImages.Store(name, path)
+	s.pendingImages.Store(name, pendingPastedImage{path: path, ownedTemp: ownedTemp})
 	ref := "[image:" + name + "]"
 	message = strings.TrimSpace(message)
 	if message != "" {
@@ -310,6 +320,39 @@ func (s *interactiveSession) attachImage(path, message string) error {
 		loadUIBus().PrintSystem(i18n.T("system.image_pasted", "name", name))
 	}
 	return nil
+}
+
+func (s *interactiveSession) expandPendingImages(text string) string {
+	s.pendingImages.Range(func(key, value any) bool {
+		name, _ := key.(string)
+		entry, ok := value.(pendingPastedImage)
+		if !ok {
+			if legacyPath, isStr := value.(string); isStr {
+				entry = pendingPastedImage{path: legacyPath}
+			}
+		}
+		if name != "" && entry.path != "" {
+			placeholder := "[image:" + name + "]"
+			if strings.Contains(text, placeholder) {
+				text = strings.ReplaceAll(text, placeholder, "[image: "+entry.path+"]")
+			} else if entry.ownedTemp {
+				_ = os.Remove(entry.path)
+			}
+		}
+		s.pendingImages.Delete(key)
+		return true
+	})
+	return text
+}
+
+func (s *interactiveSession) cleanupUnusedPastedImages() {
+	s.pendingImages.Range(func(key, value any) bool {
+		if entry, ok := value.(pendingPastedImage); ok && entry.ownedTemp && entry.path != "" {
+			_ = os.Remove(entry.path)
+		}
+		s.pendingImages.Delete(key)
+		return true
+	})
 }
 
 // wireFooter creates the sticky footer and status line, connects the slash

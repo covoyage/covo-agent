@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/covoyage/covo-agent/internal/cli"
 	toolsmedia "github.com/covoyage/covo-agent/internal/tools/media"
 	"github.com/covoyage/covonaut/agentcore"
 )
@@ -171,7 +172,7 @@ func readImageBytes(ctx context.Context, path string) ([]byte, string, error) {
 	mime := http.DetectContentType(data)
 	switch mime {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return data, mime, nil
+		return toolsmedia.PrepareImageBytes(data, mime, cli.IsEnabled("safe-image-decoder"))
 	case "application/pdf":
 		return nil, "", fmt.Errorf("%s is a PDF, not an image; use read on the PDF path instead", filepath.Base(path))
 	default:

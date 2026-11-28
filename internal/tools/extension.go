@@ -1056,6 +1056,53 @@ func (e *Extension) CloseMCPConnections() {
 	}
 }
 
+// MCPToolAnnotations resolves cached MCP tool annotations for either a direct
+// mcp__<server>__<tool> invocation or an mcp action=="call" envelope.
+func (e *Extension) MCPToolAnnotations(toolName string, rawArgs json.RawMessage) *MCPToolAnnotations {
+	if e == nil || e.mcpStore == nil {
+		return nil
+	}
+	serverName, remoteTool, ok := SplitMCPToolName(toolName)
+	if !ok && toolName == "mcp" && len(rawArgs) > 0 {
+		var envelope struct {
+			Action string `json:"action"`
+			Server string `json:"server"`
+			Name   string `json:"name"`
+			Tool   string `json:"tool"`
+		}
+		if json.Unmarshal(rawArgs, &envelope) == nil && (envelope.Action == "call" || (envelope.Action == "" && envelope.Tool != "")) {
+			serverName = strings.TrimSpace(envelope.Server)
+			remoteTool = strings.TrimSpace(envelope.Tool)
+			if s, t, split := SplitMCPToolName(remoteTool); split {
+				if serverName == "" {
+					serverName = s
+				}
+				remoteTool = t
+			} else if s, t, split := SplitMCPToolName(strings.TrimSpace(envelope.Name)); split && serverName == "" && remoteTool == "" {
+				serverName, remoteTool = s, t
+			}
+			ok = serverName != "" && remoteTool != ""
+		}
+	}
+	if !ok {
+		return nil
+	}
+	e.mcpStore.mu.Lock()
+	srv := e.mcpStore.servers[serverName]
+	e.mcpStore.mu.Unlock()
+	if srv == nil || !srv.connected {
+		return nil
+	}
+	srv.toolsMu.RLock()
+	defer srv.toolsMu.RUnlock()
+	for _, def := range srv.tools {
+		if def.Name == remoteTool {
+			return def.Annotations.clone()
+		}
+	}
+	return nil
+}
+
 // NewCronScheduler creates a cron scheduler using the extension's store.
 func (e *Extension) NewCronScheduler(runner CronRunner) *CronScheduler {
 	return NewCronScheduler(e.cronStore, runner)

@@ -112,6 +112,36 @@ func TestRootCommandParsesPrintShorthand(t *testing.T) {
 	}
 }
 
+func TestRootCommandNonInteractiveTrustSelection(t *testing.T) {
+	root := newRootCommand()
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"exec"}, true},
+		{[]string{"review"}, true},
+		{[]string{"acp"}, false},
+		{[]string{}, false},
+	} {
+		cmd, _, err := root.Find(tc.args)
+		if err != nil {
+			t.Fatalf("find %v: %v", tc.args, err)
+		}
+		if got := requiresProjectTrust(cmd, &rootOptions{}); got != tc.want {
+			t.Fatalf("requiresProjectTrust(%v) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
+	if !requiresProjectTrust(root, &rootOptions{print: "hi"}) {
+		t.Fatal("expected --print mode to require project trust")
+	}
+	if err := root.ParseFlags([]string{"--trust"}); err != nil {
+		t.Fatal(err)
+	}
+	if trusted, err := root.Flags().GetBool("trust"); err != nil || !trusted {
+		t.Fatalf("expected --trust flag true, got %v err=%v", trusted, err)
+	}
+}
+
 func TestRootCommandRegistersExec(t *testing.T) {
 	root := newRootCommand()
 	cmd, _, err := root.Find([]string{"exec"})

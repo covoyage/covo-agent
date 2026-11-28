@@ -21,6 +21,7 @@ import (
 	runtimeapp "github.com/covoyage/covo-agent/internal/app"
 	"github.com/covoyage/covo-agent/internal/cli"
 	"github.com/covoyage/covo-agent/internal/cli/commands/shared"
+	"github.com/covoyage/covo-agent/internal/contextdata"
 )
 
 type covoAgentInstance struct {
@@ -57,13 +58,18 @@ func (a *covoAgentInstance) run(ctx context.Context, input string, message *agen
 		messages := state.Messages()
 		alreadyPresent := false
 		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Name == "covo_project_context" {
+			if contextdata.IsACPHostMessage(messages[i]) {
 				alreadyPresent = messages[i].Content == a.hostContext
 				break
 			}
 		}
 		if !alreadyPresent {
-			state.AddMessage(agentcore.Message{Role: agentcore.RoleUser, Name: "covo_project_context", Content: a.hostContext})
+			state.AddMessage(agentcore.Message{
+				Role:     agentcore.RoleUser,
+				Name:     contextdata.ProjectName,
+				Content:  a.hostContext,
+				Metadata: map[string]any{"covo_context_source": "acp-host"},
+			})
 		}
 	}
 	if message != nil {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/covoyage/covo-agent/internal/cli"
 	"github.com/covoyage/covonaut/agentcore"
 )
 
@@ -182,9 +183,18 @@ func describeOneImage(ctx context.Context, path, workDir string, transport http.
 
 func loadImage(ctx context.Context, path, workDir string, transport http.RoundTripper) (abs, mediaType string, data []byte, err error) {
 	if u, perr := url.Parse(path); perr == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return fetchRemoteImage(ctx, u, transport)
+		abs, mediaType, data, err = fetchRemoteImage(ctx, u, transport)
+	} else {
+		abs, mediaType, data, err = loadLocalImage(path, workDir)
 	}
-	return loadLocalImage(path, workDir)
+	if err != nil {
+		return "", "", nil, err
+	}
+	data, mediaType, err = PrepareImageBytes(data, mediaType, cli.IsEnabled("safe-image-decoder"))
+	if err != nil {
+		return "", "", nil, err
+	}
+	return abs, mediaType, data, nil
 }
 
 func fetchRemoteImage(ctx context.Context, u *url.URL, transport http.RoundTripper) (abs, mediaType string, data []byte, err error) {

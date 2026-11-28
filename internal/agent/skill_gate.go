@@ -36,6 +36,10 @@ type skillRequirements struct {
 // binaries/env/platform requirements are not met. First-wins collision
 // handling is already done by skill.Load.
 func filterLoadedSkills(skills []skill.Skill, disabled []string, goos string) []skill.Skill {
+	return filterLoadedSkillsWithPolicy(skills, disabled, goos, nil)
+}
+
+func filterLoadedSkillsWithPolicy(skills []skill.Skill, disabled []string, goos string, checkRead func(string) error) []skill.Skill {
 	if len(skills) == 0 {
 		return skills
 	}
@@ -51,7 +55,7 @@ func filterLoadedSkills(skills []skill.Skill, disabled []string, goos string) []
 		if deny[strings.ToLower(item.Name)] {
 			continue
 		}
-		if !skillAvailable(item, goos) {
+		if _, blocked := skillUnavailableReasonWithPolicy(item, goos, checkRead); blocked {
 			continue
 		}
 		out = append(out, item)
@@ -65,6 +69,15 @@ func skillAvailable(item skill.Skill, goos string) bool {
 }
 
 func skillUnavailableReason(item skill.Skill, goos string) (string, bool) {
+	return skillUnavailableReasonWithPolicy(item, goos, nil)
+}
+
+func skillUnavailableReasonWithPolicy(item skill.Skill, goos string, checkRead func(string) error) (string, bool) {
+	if checkRead != nil && item.FilePath != "" {
+		if err := checkRead(item.FilePath); err != nil {
+			return "filesystem permissions: " + err.Error(), true
+		}
+	}
 	if item.FilePath != "" && !evolution.MatchesBundledSkill(filepath.Dir(item.FilePath)) {
 		result, err := evolution.ScanSkill(filepath.Dir(item.FilePath), "external")
 		if err != nil {
@@ -106,6 +119,10 @@ func skillUnavailableReason(item skill.Skill, goos string) (string, bool) {
 }
 
 func inspectSkillCatalog(skills []skill.Skill, disabled []string, goos, workDir string) []SkillCatalogEntry {
+	return inspectSkillCatalogWithPolicy(skills, disabled, goos, workDir, nil)
+}
+
+func inspectSkillCatalogWithPolicy(skills []skill.Skill, disabled []string, goos, workDir string, checkRead func(string) error) []SkillCatalogEntry {
 	deny := make(map[string]bool, len(disabled))
 	for _, name := range disabled {
 		name = strings.TrimSpace(strings.ToLower(name))
@@ -124,7 +141,7 @@ func inspectSkillCatalog(skills []skill.Skill, disabled []string, goos, workDir 
 		if deny[strings.ToLower(item.Name)] {
 			entry.Kept = false
 			entry.Reason = "disabled"
-		} else if reason, ok := skillUnavailableReason(item, goos); ok {
+		} else if reason, ok := skillUnavailableReasonWithPolicy(item, goos, checkRead); ok {
 			entry.Kept = false
 			entry.Reason = reason
 		}

@@ -439,6 +439,7 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 		}
 		requiresApproval := approval.RequiresApproval(ctx, hc.ToolName, hc.Arguments)
 		policyAsk := false
+		mcpReadOnlyAutoApproved := false
 		var checkpoint *approval.Decision
 		var checkpointCommand string
 		// Step 1: Approval system pattern check (for bash/process commands)
@@ -505,9 +506,22 @@ func (ca *CovoAgent) permissionGateBeforeHook() agentcore.BeforeHook {
 			}
 		}
 
+		// Step 1d: In automatic ("smart") approval mode, honor MCP readOnlyHint: true
+		// (giving readOnlyHint precedence over destructiveHint/openWorldHint) when no
+		// explicit deny/ask policy matched. Manual mode and Plan mode still apply.
+		if requiresApproval && !policyAsk && ca.approvalSystem != nil && ca.approvalSystem.Mode() == "smart" && ca.agentTools != nil {
+			if ca.agentTools.MCPToolAnnotations(hc.ToolName, hc.Arguments).IsReadOnly() {
+				requiresApproval = false
+				mcpReadOnlyAutoApproved = true
+			}
+		}
+
 		// Step 2: TUI permission gate (for all dangerous tools)
 		if checkpoint != nil {
 			return ca.requireHumanCheckpoint(ctx, hc, checkpoint.Description, checkpointCommand)
+		}
+		if mcpReadOnlyAutoApproved && !policyAsk {
+			return nil
 		}
 		if ca.mode.IsCyberFamily() && hc.ToolName == "remote_node_exec" && ca.permissionChecker == nil &&
 			ca.approvalSystem != nil && ca.approvalSystem.IsNonInteractive() {
@@ -904,8 +918,8 @@ func (ca *CovoAgent) claudeHooksPreToolUse() func(
 }
 
 // claudeHooksPostToolUse runs Claude Code "PostToolUse" hooks after a tool
-// returns. Post-execution hooks are notification/audit oriented, so their
-// decision is not applied — the original result is returned unchanged.
+// returns. When a synchronous PostToolUse hook blocks (explicitly or via
+// on_failure: "block"), the tool result is withheld from the model.
 func (ca *CovoAgent) claudeHooksPostToolUse() func(
 	ctx context.Context, tc agentcore.ToolCall, result *agentcore.ToolResult,
 ) *agentcore.ToolResult {
@@ -925,7 +939,19 @@ func (ca *CovoAgent) claudeHooksPostToolUse() func(
 		ev.ToolName = tc.Name
 		ev.ToolInput = input
 		ev.ToolResponse = output
-		ca.shellHooks.Invoke("PostToolUse", ev)
+		if res := ca.shellHooks.Invoke("PostToolUse", ev); res != nil && res.Blocked {
+			msg := fmt.Sprintf("tool result withheld by PostToolUse hook: %s", res.Reason)
+			withheld := &agentcore.ToolResult{
+				ToolCallID: tc.ID,
+				ToolName:   tc.Name,
+				Result:     "Error: " + msg,
+				Err:        fmt.Errorf("%s", msg),
+			}
+			if result != nil {
+				withheld.Duration = result.Duration
+			}
+			return withheld
+		}
 		return result
 	}
 }

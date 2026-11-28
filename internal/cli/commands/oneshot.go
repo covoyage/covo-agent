@@ -18,8 +18,8 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 )
 
-func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, jsonOutput bool, outputFormat, outputSchema, systemPrompt, appendSystemPrompt, permission string, addDir []string) {
-	cfg, err := cli.LoadConfig()
+func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, jsonOutput bool, outputFormat, outputSchema, systemPrompt, appendSystemPrompt, permission string, addDir []string) {
+	cfg, err := cli.LoadNonInteractiveConfig("", trust)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}

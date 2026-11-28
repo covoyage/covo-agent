@@ -51,6 +51,9 @@ type rootOptions struct {
 	// Logging
 	logLevel string
 
+	// Project trust
+	trust bool
+
 	// Exec policy flags
 	tools           []string
 	disallowedTools []string
@@ -74,7 +77,7 @@ func newRootCommand() *cobra.Command {
 			if err := applyLogLevelFlag(opts); err != nil {
 				return err
 			}
-			if err := initializeCommandRuntime(runtime, usesHostedConfiguration(cmd)); err != nil {
+			if err := initializeCommandRuntimeWithTrust(runtime, usesHostedConfiguration(cmd), requiresProjectTrust(cmd, opts), opts.trust); err != nil {
 				return err
 			}
 			// Apply OS-level sandbox early, before any file operations.
@@ -97,6 +100,7 @@ func newRootCommand() *cobra.Command {
 				Provider:           opts.provider,
 				Model:              opts.model,
 				Yolo:               opts.yolo,
+				Trust:              opts.trust,
 				Permission:         opts.permission,
 				AddDir:             opts.addDir,
 				Print:              opts.print,
@@ -126,6 +130,7 @@ func newRootCommand() *cobra.Command {
 	flags.StringSliceVar(&opts.addDir, "add-dir", nil, "extra workspace directory (repeatable, max 16)")
 	flags.StringVar(&opts.model, "model", "", "model name to use")
 	flags.BoolVar(&opts.yolo, "yolo", false, "bypass ordinary approval prompts, not hard denies or fresh-human checkpoints (use at your own risk)")
+	flags.BoolVar(&opts.trust, "trust", false, "trust the current project's executable configuration (MCP servers, providers, hooks) for non-interactive runs and persist trust")
 	flags.StringVarP(&opts.print, "print", "p", "", "run a single prompt and print the result (no TUI)")
 	flags.StringVarP(&opts.print, "oneshot", "z", "", "alias for --print")
 	flags.StringVar(&opts.print, "pipe", "", "alias for --print")
@@ -239,6 +244,7 @@ func (opts *rootOptions) headlessOptions(prompt string) *headless.Options {
 		DisallowedTools:    opts.disallowedTools,
 		Permission:         opts.permission,
 		Yolo:               opts.yolo,
+		Trust:              opts.trust,
 		AddDir:             opts.addDir,
 		Allow:              opts.allowPatterns,
 		Deny:               opts.denyPatterns,
@@ -314,7 +320,24 @@ func usesHostedConfiguration(cmd *cobra.Command) bool {
 	return false
 }
 
+func requiresProjectTrust(cmd *cobra.Command, opts *rootOptions) bool {
+	if cmd == nil {
+		return false
+	}
+	if cmd.Name() == "exec" || cmd.Name() == "review" {
+		return true
+	}
+	if opts != nil && strings.TrimSpace(opts.print) != "" {
+		return true
+	}
+	return false
+}
+
 func initializeCommandRuntime(runtime *cli.CommandRuntime, hosted bool) error {
+	return initializeCommandRuntimeWithTrust(runtime, hosted, false, false)
+}
+
+func initializeCommandRuntimeWithTrust(runtime *cli.CommandRuntime, hosted, nonInteractive, trust bool) error {
 	if runtime.Cfg != nil {
 		return nil
 	}
@@ -327,9 +350,12 @@ func initializeCommandRuntime(runtime *cli.CommandRuntime, hosted bool) error {
 		log.Printf("load .env: %v", err)
 	}
 	var cfg *cli.Config
-	if hosted {
+	switch {
+	case hosted:
 		cfg, err = cli.LoadHostedConfig("")
-	} else {
+	case nonInteractive:
+		cfg, err = cli.LoadNonInteractiveConfig("", trust)
+	default:
 		cfg, err = cli.LoadConfig()
 	}
 	if err != nil {

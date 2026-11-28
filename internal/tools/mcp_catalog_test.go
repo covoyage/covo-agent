@@ -443,6 +443,10 @@ func TestMCPHTTPServerStreamRefreshesPaginatedCatalog(t *testing.T) {
 	notify := make(chan struct{}, 1)
 	streamClosed := make(chan struct{})
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method == http.MethodGet {
 			defer close(streamClosed)
 			if r.Header.Get("Mcp-Session-Id") != "catalog-session" || r.Header.Get("Mcp-Protocol-Version") != "2025-11-25" {

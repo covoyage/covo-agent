@@ -51,6 +51,12 @@ func (sm *SkillManager) ExecuteScript(name, scriptRelPath string, args []string)
 	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
 		return "", fmt.Errorf("script %q not found in skill %q", relPath, name)
 	}
+	if err := withinSkillRoot(scriptPath, filepath.Join(skillDir, "scripts")); err != nil {
+		return "", fmt.Errorf("script escapes scripts/ directory: %w", err)
+	}
+	if err := sm.checkRead(scriptPath); err != nil {
+		return "", fmt.Errorf("script %q cannot be executed: %w", relPath, err)
+	}
 
 	return runScript(scriptPath, args, skillDir)
 }

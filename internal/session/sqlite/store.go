@@ -86,17 +86,18 @@ const sessionSchema = `
 		);
 
 		CREATE TABLE IF NOT EXISTS sessions (
-			id          TEXT PRIMARY KEY,
-			title       TEXT DEFAULT '',
-			cwd         TEXT DEFAULT '',
-			status      TEXT DEFAULT 'active',
-			parent_id   TEXT DEFAULT '',
-			label       TEXT DEFAULT '',
-			summary     TEXT DEFAULT '',
-			created_at  INTEGER DEFAULT (unixepoch()),
-			updated_at  INTEGER DEFAULT (unixepoch()),
-			turn        INTEGER DEFAULT 0,
-			total_tokens INTEGER DEFAULT 0
+			id            TEXT PRIMARY KEY,
+			title         TEXT DEFAULT '',
+			cwd           TEXT DEFAULT '',
+			status        TEXT DEFAULT 'active',
+			parent_id     TEXT DEFAULT '',
+			label         TEXT DEFAULT '',
+			summary       TEXT DEFAULT '',
+			created_at    INTEGER DEFAULT (unixepoch()),
+			updated_at    INTEGER DEFAULT (unixepoch()),
+			turn          INTEGER DEFAULT 0,
+			total_tokens  INTEGER DEFAULT 0,
+			message_count INTEGER DEFAULT 0
 		);
 
 		CREATE TABLE IF NOT EXISTS messages (
@@ -142,7 +143,18 @@ const sessionSchema = `
 			VALUES (new.rowid, new.content, new.session_id, new.role);
 		END;
 
+		CREATE TRIGGER IF NOT EXISTS sessions_msg_count_ai AFTER INSERT ON messages BEGIN
+			UPDATE sessions SET message_count = message_count + 1 WHERE id = new.session_id;
+		END;
+
+		CREATE TRIGGER IF NOT EXISTS sessions_msg_count_ad AFTER DELETE ON messages BEGIN
+			UPDATE sessions SET message_count = MAX(message_count - 1, 0) WHERE id = old.session_id;
+		END;
+
 		CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
+		CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC, id DESC);
+		CREATE INDEX IF NOT EXISTS idx_sessions_cwd_updated ON sessions(cwd, updated_at DESC, id DESC);
+		CREATE INDEX IF NOT EXISTS idx_sessions_parent_updated ON sessions(parent_id, updated_at DESC, id DESC);
 
 		CREATE TABLE IF NOT EXISTS prompt_queue (
 			session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -157,10 +169,30 @@ const sessionSchema = `
 		CREATE INDEX IF NOT EXISTS idx_prompt_queue_session ON prompt_queue(session_id);
 	`
 
+func hasSessionColumn(tx *sql.Tx, table, name string) (tableExists, colExists bool, err error) {
+	cols, err := sessionColumns(tx, table)
+	if err != nil {
+		return false, false, err
+	}
+	if len(cols) == 0 {
+		return false, false, nil
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.name, name) {
+			return true, true, nil
+		}
+	}
+	return true, false, nil
+}
+
 func (s *Store) migrate() error {
 	var legacyFTS bool
 	if err := s.writeTx(context.Background(), func(tx *sql.Tx) error {
 		legacy, err := checkSessionCompatibility(tx)
+		if err != nil {
+			return err
+		}
+		hadSessions, hadMsgCount, err := hasSessionColumn(tx, "sessions", "message_count")
 		if err != nil {
 			return err
 		}
@@ -169,6 +201,11 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.Exec(sessionSchema); err != nil {
 			return err
+		}
+		if hadSessions && !hadMsgCount {
+			if _, err := tx.Exec(`UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id)`); err != nil {
+				return fmt.Errorf("backfill sessions.message_count: %w", err)
+			}
 		}
 		legacyFTS, err = migrateFTSTrigram(tx)
 		if err != nil {
@@ -424,9 +461,9 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	return s.DeleteSession(ctx, key)
 }
 
-// List returns all session IDs.
+// List returns all session IDs ordered deterministically by recency and ID tie-breaker.
 func (s *Store) List(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM sessions ORDER BY updated_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM sessions ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -463,16 +500,15 @@ type SessionInfo struct {
 	MsgCount    int
 }
 
-// ListSessions returns session metadata ordered by last update.
+// ListSessions returns session metadata ordered deterministically by last update
+// and session ID tie-breaker without scanning the messages table.
 func (s *Store) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.id, s.title, s.cwd, s.status, s.parent_id, s.label, s.summary,
 		       s.created_at, s.updated_at, s.turn, s.total_tokens,
-		       COALESCE(m.cnt, 0)
+		       COALESCE(s.message_count, 0)
 		FROM sessions s
-		LEFT JOIN (SELECT session_id, COUNT(*) AS cnt FROM messages GROUP BY session_id) m
-		       ON m.session_id = s.id
-		ORDER BY s.updated_at DESC
+		ORDER BY s.updated_at DESC, s.id DESC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
@@ -602,11 +638,10 @@ func (s *Store) LatestSessionID(ctx context.Context, cwd string) (string, error)
 	}
 	var id string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT s.id
-		FROM sessions s
-		WHERE s.cwd = ?
-		  AND COALESCE((SELECT COUNT(*) FROM messages WHERE session_id = s.id), 0) > 0
-		ORDER BY s.updated_at DESC
+		SELECT id
+		FROM sessions
+		WHERE cwd = ? AND message_count > 0
+		ORDER BY updated_at DESC, id DESC
 		LIMIT 1
 	`, cwd).Scan(&id)
 	if err == sql.ErrNoRows {

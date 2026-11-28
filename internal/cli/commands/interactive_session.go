@@ -78,6 +78,7 @@ type interactiveSession struct {
 	cancelRun     atomic.Pointer[context.CancelFunc]
 	cancelSide    atomic.Pointer[context.CancelFunc]
 	pendingImages sync.Map
+	lastSteeredAt atomic.Int64
 	turnMu        sync.Mutex
 	turnActive    *turnReservation
 	wakeScope     string
@@ -185,7 +186,7 @@ func RunInteractive(opts *RunOptions, runtime *cli.CommandRuntime) {
 		printPrompt = strings.TrimSpace(string(data))
 	}
 	if printPrompt != "" {
-		runOneshot(printPrompt, opts.Mode, opts.Provider, opts.Model, opts.Yolo, opts.JSON, opts.OutputFormat, opts.OutputSchema, opts.SystemPrompt, opts.AppendSystemPrompt, opts.Permission, opts.AddDir)
+		runOneshot(printPrompt, opts.Mode, opts.Provider, opts.Model, opts.Yolo, opts.Trust, opts.JSON, opts.OutputFormat, opts.OutputSchema, opts.SystemPrompt, opts.AppendSystemPrompt, opts.Permission, opts.AddDir)
 		return
 	}
 
@@ -360,6 +361,7 @@ func (s *interactiveSession) run() {
 		log.Fatalf("start tui: %v", err)
 	}
 	defer s.app.Stop()
+	defer s.cleanupUnusedPastedImages()
 	agentui.CaptureTerminalProbe(s.app)
 	if typeahead != "" {
 		if ed := s.app.Editor(); ed != nil {

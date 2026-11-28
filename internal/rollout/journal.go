@@ -195,12 +195,62 @@ func (s *Store) loadEvents(ctx context.Context, tx *sql.Tx, r *Rollout, count in
 	return nil
 }
 
+func isSkeletonLifecycleEvent(kind string) bool {
+	return kind == "begin" || kind == "end" || kind == "error" || kind == "complete"
+}
+
+func (r *Recorder) prepareBudgetedEventLocked(event *journalEvent) bool {
+	if r.budget == nil || event.Kind == "complete" {
+		return true
+	}
+	if r.budgetStopped && event.Kind != "complete" {
+		return false
+	}
+	if r.budget.applyPerPayloadBounds(event) {
+		r.markPartialLocked("exceeds_max_payload_bytes")
+	}
+	allowReserve := isSkeletonLifecycleEvent(event.Kind)
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		return true // let downstream encoder surface error
+	}
+	if r.budget.reserve(int64(len(encoded)), allowReserve) {
+		return true
+	}
+	r.markPartialLocked("bundle_budget_exhausted")
+	stripEventPayloadsForExhaustedBudget(event)
+	stripped, err := json.Marshal(event)
+	if err != nil {
+		return false
+	}
+	if r.budget.reserve(int64(len(stripped)), true) {
+		return true
+	}
+	// Hard ceiling reached even for stripped event: stop cleanly at last complete event.
+	r.budgetStopped = true
+	return false
+}
+
+func (r *Recorder) markPartialLocked(reason string) {
+	r.partialPayloads = true
+	if r.rollout.Metadata == nil {
+		r.rollout.Metadata = make(map[string]string)
+	}
+	r.rollout.Metadata["partial_payloads"] = "true"
+	if reason == "bundle_budget_exhausted" {
+		r.rollout.Metadata["bundle_budget_exhausted"] = "true"
+	}
+}
+
 func (r *Recorder) appendEventLocked(event journalEvent) error {
 	for len(r.pending) >= MaxPendingEvents {
 		space := r.pendingSpace
 		r.mu.Unlock()
 		<-space
 		r.mu.Lock()
+	}
+	if !r.prepareBudgetedEventLocked(&event) {
+		return r.recordErr
 	}
 	header, err := deepCopyRollout(r.rollout)
 	if err != nil {

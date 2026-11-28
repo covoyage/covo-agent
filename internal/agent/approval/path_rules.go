@@ -147,9 +147,9 @@ func (s *System) CheckPathPolicy(toolName string, arguments json.RawMessage) *De
 
 	toolName = strings.ToLower(toolName)
 
-	// Extract file path from tool arguments.
+	// Extract file path and MCP tool names from tool name + arguments.
 	toolPath := extractToolPath(toolName, arguments)
-	mcpToolName := extractMCPToolName(arguments)
+	mcpToolNames := extractMCPToolNames(toolName, arguments)
 
 	// Check in precedence order: deny > ask > allow.
 	for _, action := range []PathRuleAction{PathRuleDeny, PathRuleAsk, PathRuleAllow} {
@@ -157,7 +157,7 @@ func (s *System) CheckPathPolicy(toolName string, arguments json.RawMessage) *De
 			if r.action != action {
 				continue
 			}
-			if !matchToolWithRule(toolName, toolPath, mcpToolName, r) {
+			if !matchToolWithRule(toolName, toolPath, mcpToolNames, r) {
 				continue
 			}
 			switch action {
@@ -179,16 +179,21 @@ func (s *System) CheckPathPolicy(toolName string, arguments json.RawMessage) *De
 }
 
 // matchToolWithRule checks if a tool call matches a path rule.
-func matchToolWithRule(toolName, toolPath, mcpToolName string, r pathRule) bool {
+func matchToolWithRule(toolName, toolPath string, mcpToolNames []string, r pathRule) bool {
 	// Handle MCPTool rules.
 	if r.toolGroup == "mcp" || r.toolGroup == "mcptool" || r.toolGroup == "mcp_tool" {
-		if mcpToolName == "" {
+		if len(mcpToolNames) == 0 {
 			return false
 		}
 		if r.pathGlob == "" {
 			return true // matches any MCP tool
 		}
-		return matchDoubleStar(mcpToolName, r.pathGlob)
+		for _, candidate := range mcpToolNames {
+			if matchDoubleStar(candidate, r.pathGlob) {
+				return true
+			}
+		}
+		return false
 	}
 
 	// Check if the tool matches the rule's tool group.
@@ -266,7 +271,54 @@ func extractToolPath(toolName string, args json.RawMessage) string {
 	return ""
 }
 
-// extractMCPToolName extracts the MCP tool name from arguments.
+// extractMCPToolNames extracts candidate MCP tool identifiers from a direct
+// mcp__<server>__<tool> tool name or an mcp call envelope ({server, tool} /
+// {tool_name} / {name} / {mcp_tool}).
+func extractMCPToolNames(toolName string, args json.RawMessage) []string {
+	seen := make(map[string]bool)
+	var names []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		names = append(names, s)
+		if strings.HasPrefix(s, "mcp__") {
+			trimmed := strings.TrimPrefix(s, "mcp__")
+			if trimmed != "" && !seen[trimmed] {
+				seen[trimmed] = true
+				names = append(names, trimmed)
+			}
+		}
+	}
+
+	if strings.HasPrefix(toolName, "mcp__") {
+		add(toolName)
+	}
+	if primary := extractMCPToolName(args); primary != "" {
+		add(primary)
+	}
+	if len(args) > 0 {
+		var env struct {
+			Action string `json:"action"`
+			Server string `json:"server"`
+			Tool   string `json:"tool"`
+		}
+		if json.Unmarshal(args, &env) == nil && (env.Action == "call" || (env.Action == "" && env.Tool != "")) {
+			if strings.HasPrefix(env.Tool, "mcp__") {
+				add(env.Tool)
+			} else if env.Server != "" && env.Tool != "" {
+				add(env.Server + "__" + env.Tool)
+				add("mcp__" + env.Server + "__" + env.Tool)
+			} else if env.Tool != "" {
+				add(env.Tool)
+			}
+		}
+	}
+	return names
+}
+
 // MCP tools typically have a "name" or "tool_name" field.
 func extractMCPToolName(args json.RawMessage) string {
 	if len(args) == 0 {

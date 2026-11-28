@@ -48,7 +48,8 @@ func NewPRCommand() *cobra.Command {
 			if len(args) > 0 {
 				base = args[0]
 			}
-			return runReview(cmd.OutOrStdout(), base, false)
+			trust, _ := cmd.Flags().GetBool("trust")
+			return runReview(cmd.OutOrStdout(), base, false, trust)
 		},
 	})
 	return prCmd
@@ -64,7 +65,7 @@ func cmdPR(args []string) {
 	case "create":
 		cmdPRCreate(args[1:])
 	case "review":
-		if err := runReview(os.Stdout, "", false); err != nil {
+		if err := runReview(os.Stdout, "", false, false); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

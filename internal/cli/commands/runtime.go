@@ -8,6 +8,7 @@ type RunOptions struct {
 	Provider           string
 	Model              string
 	Yolo               bool
+	Trust              bool
 	Permission         string
 	AddDir             []string
 	Print              string

@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"github.com/covoyage/covo-agent/internal/cli"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,16 +27,18 @@ type rule struct {
 }
 
 type PolicyEngine struct {
-	mu    sync.RWMutex
-	rules []rule
+	mu                sync.RWMutex
+	rules             []rule
+	canonicalMatching bool
 }
 
 type policyFile struct {
-	Allow      []string        `yaml:"allow,omitempty"`
-	Deny       []string        `yaml:"deny,omitempty"`
-	PromptUser []string        `yaml:"prompt_user,omitempty"` // literal command prefixes, not path globs
-	Tools      *toolPolicyFile `yaml:"tools,omitempty"`
-	Paths      *pathPolicyFile `yaml:"paths,omitempty"`
+	CanonicalMatching bool            `yaml:"canonical_matching,omitempty"`
+	Allow             []string        `yaml:"allow,omitempty"`
+	Deny              []string        `yaml:"deny,omitempty"`
+	PromptUser        []string        `yaml:"prompt_user,omitempty"` // literal command prefixes, not path globs
+	Tools             *toolPolicyFile `yaml:"tools,omitempty"`
+	Paths             *pathPolicyFile `yaml:"paths,omitempty"`
 }
 
 // toolPolicyFile defines tool-level allow/deny rules using group aliases.
@@ -75,7 +79,10 @@ func readPolicySnapshot(path string) (*policySnapshot, error) {
 	if err := yaml.Unmarshal(data, &file); err != nil {
 		return nil, err
 	}
-	snapshot := &policySnapshot{commands: &PolicyEngine{}, paths: compilePathRules(file.Paths)}
+	snapshot := &policySnapshot{
+		commands: &PolicyEngine{canonicalMatching: file.CanonicalMatching},
+		paths:    compilePathRules(file.Paths),
+	}
 	checkpoints, err := compilePromptUserRules(file.PromptUser)
 	if err != nil {
 		return nil, err
@@ -177,6 +184,7 @@ func LoadPolicy(path string) error {
 	}
 	globalPolicy.mu.Lock()
 	globalPolicy.rules = rules
+	globalPolicy.canonicalMatching = pf.CanonicalMatching
 	globalPolicy.mu.Unlock()
 
 	// Compile tool-level rules from the tools section.
@@ -236,6 +244,10 @@ func LoadPolicyFromDirs(dirs ...string) {
 	}
 }
 
+func canonicalFold(s string) string {
+	return norm.NFC.String(cases.Fold().String(norm.NFC.String(s)))
+}
+
 func (pe *PolicyEngine) check(command string) (RuleAction, string, bool) {
 	pe.mu.RLock()
 	defer pe.mu.RUnlock()
@@ -243,28 +255,44 @@ func (pe *PolicyEngine) check(command string) (RuleAction, string, bool) {
 		return "", "", false
 	}
 	cmd := strings.TrimSpace(command)
+	canonical := pe.canonicalMatching
 	// Deny takes precedence, then fresh checkpoints, then ordinary allows.
 	// This ensures that a command matching both an allow and a deny pattern
 	// is always denied.
 	for _, r := range pe.rules {
-		if r.action == RuleDeny && matchPolicy(cmd, r.pattern) {
+		if r.action == RuleDeny && matchPolicyWithMode(cmd, r.pattern, canonical) {
 			return r.action, r.pattern, true
 		}
 	}
 	for _, r := range pe.rules {
-		if r.action == RulePromptUser && strings.HasPrefix(cmd, r.pattern) {
+		if r.action == RulePromptUser && matchPromptUserPrefix(cmd, r.pattern, canonical) {
 			return r.action, r.pattern, true
 		}
 	}
 	for _, r := range pe.rules {
-		if r.action == RuleAllow && matchPolicy(cmd, r.pattern) {
+		if r.action == RuleAllow && matchPolicyWithMode(cmd, r.pattern, canonical) {
 			return r.action, r.pattern, true
 		}
 	}
 	return "", "", false
 }
 
+func matchPromptUserPrefix(cmd, prefix string, canonical bool) bool {
+	if !canonical {
+		return strings.HasPrefix(cmd, prefix)
+	}
+	return strings.HasPrefix(canonicalFold(cmd), canonicalFold(prefix))
+}
+
 func matchPolicy(command, pattern string) bool {
+	return matchPolicyWithMode(command, pattern, false)
+}
+
+func matchPolicyWithMode(command, pattern string, canonical bool) bool {
+	if canonical {
+		command = canonicalFold(command)
+		pattern = canonicalFold(pattern)
+	}
 	if strings.HasPrefix(pattern, "/") {
 		return matchPathGlob(command, pattern)
 	}
