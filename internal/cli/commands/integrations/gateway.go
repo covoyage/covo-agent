@@ -445,7 +445,7 @@ func startGateway(pidFile string) {
 	skillCfgGet, skillCfgSet := shared.SkillConfigFns(cfg)
 	var gw *gateway.Gateway
 	factory := func(ctx context.Context) (gateway.Agent, error) {
-		ca, err := agent.NewCovoAgent(agent.CovoAgentConfig{
+		agentCfg := agent.CovoAgentConfig{
 			Mode:                     mode,
 			Provider:                 llm,
 			ProviderName:             providerType,
@@ -462,7 +462,9 @@ func startGateway(pidFile string) {
 			LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
 			Surface:                  agent.SurfaceGateway,
 			MCPServers:               shared.MCPAgentConfig(cfg),
-		})
+		}
+		shared.ApplyCommonAgentConfig(&agentCfg, cfg)
+		ca, err := agent.NewCovoAgent(agentCfg)
 		if err != nil {
 			return nil, fmt.Errorf("create agent: %w", err)
 		}

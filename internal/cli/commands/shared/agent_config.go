@@ -113,6 +113,64 @@ func BrowserPolicyFromConfig(cfg *cli.Config) *agenttools.BrowserPolicyConfig {
 	return out
 }
 
+// ApplyCommonAgentConfig fills unset policy, model-tuning, skill, and
+// workspace-boundary fields on dst from cfg so every entrypoint (TUI,
+// headless, oneshot, ACP, gateway, MCP, cron, review) applies consistent
+// configuration without drift. Caller-populated fields take precedence.
+func ApplyCommonAgentConfig(dst *agent.CovoAgentConfig, cfg *cli.Config) {
+	if dst == nil || cfg == nil {
+		return
+	}
+	if dst.ThinkingCfg == nil {
+		dst.ThinkingCfg = ThinkingConfigFromCLI(cfg)
+	}
+	if dst.FrequencyPenalty == 0 {
+		dst.FrequencyPenalty = FrequencyPenaltyFromCLI(cfg)
+	}
+	if dst.PresencePenalty == 0 {
+		dst.PresencePenalty = PresencePenaltyFromCLI(cfg)
+	}
+	if dst.Auxiliary == nil {
+		dst.Auxiliary = AuxiliaryConfigFromCLI(cfg)
+	}
+	if dst.AuxiliaryProviderBuilder == nil {
+		dst.AuxiliaryProviderBuilder = cli.ResolveAuxiliaryProviderBuilder()
+	}
+	if len(dst.SkillExtraDirs) == 0 {
+		dst.SkillExtraDirs = SkillExtraDirs(cfg)
+	}
+	if len(dst.SkillDisabled) == 0 {
+		dst.SkillDisabled = SkillDisabled(cfg)
+	}
+	if dst.SkillConfigGet == nil || dst.SkillConfigSet == nil {
+		get, set := SkillConfigFns(cfg)
+		if dst.SkillConfigGet == nil {
+			dst.SkillConfigGet = get
+		}
+		if dst.SkillConfigSet == nil {
+			dst.SkillConfigSet = set
+		}
+	}
+	if !dst.WorkspaceOnly {
+		dst.WorkspaceOnly = WorkspaceOnlyFromConfig(cfg)
+	}
+	if dst.ComputerUse == nil {
+		dst.ComputerUse = ComputerUseFromConfig(cfg)
+	}
+	if dst.ComputerUsePolicy == nil {
+		dst.ComputerUsePolicy = ComputerUsePolicyFromConfig(cfg)
+	}
+	if dst.BrowserPolicy == nil {
+		dst.BrowserPolicy = BrowserPolicyFromConfig(cfg)
+	}
+	if !dst.LeanTools && dst.Mode != "" {
+		dst.LeanTools = LeanToolsEnabledFor(cfg, string(dst.Mode))
+	}
+	if dst.ApprovalCfg == nil {
+		dst.ApprovalCfg = ApprovalConfigFromCLI(cfg, false)
+	}
+}
+
 // AuxiliaryConfigFromCLI converts cli.AuxiliaryConfig to agent.AuxiliaryConfig.
 // Returns nil when no auxiliary config is set, so the agent falls back to the
 // main provider/model for all auxiliary tasks.

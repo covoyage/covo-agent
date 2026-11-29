@@ -628,6 +628,31 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init session manager: %w", err)
 	}
+	var rolloutSt *rollout.Store
+	var sb sandbox.Sandbox
+	var toolsExt *agenttools.Extension
+	var ca *CovoAgent
+	initSucceeded := false
+	defer func() {
+		if initSucceeded {
+			return
+		}
+		if ca != nil {
+			ca.Close()
+			return
+		}
+		if toolsExt != nil {
+			toolsExt.CloseMCPConnections()
+			_ = toolsExt.Dispose()
+		}
+		if sb != nil {
+			_ = sb.Close()
+		}
+		if rolloutSt != nil {
+			_ = rolloutSt.Close()
+		}
+		sessionMgr.Close()
+	}()
 
 	// Initialize goal store (separate table, survives ALL compaction).
 	// Shares the session store's SQLite connection.
@@ -637,11 +662,9 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	}
 
 	// Initialize rollout store (opt-in via COVO_ROLLOUT=true).
-	var rolloutSt *rollout.Store
 	if envBool("COVO_ROLLOUT", false) {
 		rolloutSt, err = rollout.NewStore(cfg.HomeDir)
 		if err != nil {
-			sessionMgr.Close()
 			return nil, fmt.Errorf("initialize rollout persistence: %w", err)
 		}
 	}
@@ -655,7 +678,8 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		sandboxCfg.Network = true
 		sandboxCfg.Mounts = append(sandboxCfg.Mounts, sandbox.Mount{Source: cfg.WorkingDir, Target: "/workspace", ReadOnly: true})
 	}
-	sb, sbErr := sandbox.New(sandboxCfg)
+	var sbErr error
+	sb, sbErr = sandbox.New(sandboxCfg)
 	if sbErr != nil {
 		sb = nil
 	}
@@ -678,7 +702,6 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	}
 
 	// Default SpawnRunner: creates a child agentcore.Agent with restricted toolsets
-	var ca *CovoAgent
 	spawnRunner := cfg.SpawnRunner
 	if spawnRunner == nil {
 		provider := cfg.Provider
@@ -692,9 +715,10 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		spawnRunner = func(ctx context.Context, task string, toolsetNames []string, maxTurns int) (string, error) {
 			// Allow provider/model override from context (set by sessions_spawn tool)
 			childProvider := provider
+			childProviderName := providerName
 			if override := toolssubagent.SubagentProviderFromContext(ctx); override != "" {
 				childProvider = nil // will be resolved by NewCovoAgent from ProviderName
-				providerName = override
+				childProviderName = override
 			}
 			childModel := model
 			if override := toolssubagent.SubagentModelFromContext(ctx); override != "" {
@@ -741,7 +765,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 				IsSubagent:          true,
 				SubagentRole:        childRole,
 				Provider:            childProvider,
-				ProviderName:        providerName,
+				ProviderName:        childProviderName,
 				Model:               childModel,
 				WorkingDir:          childWorkingDir,
 				HomeDir:             homeDir,
@@ -898,7 +922,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 			return nil, err
 		}
 	}
-	toolsExt := agenttools.NewExtension(agenttools.ExtensionConfig{
+	toolsExt = agenttools.NewExtension(agenttools.ExtensionConfig{
 		SessionsDir:       filepath.Join(cfg.HomeDir, "sessions"),
 		HomeDir:           cfg.HomeDir,
 		HandoffCallback:   stdinHandoffCallback,
@@ -1036,17 +1060,20 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	ca.workspaceOnly = cfg.WorkspaceOnly
 	ca.extraWorkspaceRoots = extraWorkspaceRoots
 	ca.trajectory = NewTrajectoryRecorder(cfg.Model, "", filepath.Join(cfg.HomeDir, "trajectories"))
-	ca.lspManager = lsp.NewManager(lsp.ManagerConfig{
-		Enabled:     envBool("LSP_ENABLED", true),
-		IdleTimeout: 10 * time.Minute,
-	})
-
-	// Wire @problems context reference to LSP diagnostics.
-	if ca.lspManager != nil {
-		lspMgr := ca.lspManager
-		SetProblemsProvider(func(cwd string) string {
-			return lspMgr.CollectAllDiagnostics(cwd)
+	if !ca.isSubagent() {
+		ca.lspManager = lsp.NewManager(lsp.ManagerConfig{
+			Enabled:     envBool("LSP_ENABLED", true),
+			IdleTimeout: 10 * time.Minute,
 		})
+
+		// Wire @problems context reference to the root agent's LSP diagnostics.
+		// Child subagents must not overwrite the global provider.
+		if ca.lspManager != nil {
+			lspMgr := ca.lspManager
+			SetProblemsProvider(func(cwd string) string {
+				return lspMgr.CollectAllDiagnostics(cwd)
+			})
+		}
 	}
 
 	ca.costTracker = NewCostTracker(cfg.ProviderName, cfg.Model)
@@ -1181,7 +1208,6 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	// Auto-connect MCP servers defined in config.
 	if len(cfg.MCPServers) > 0 && ca.agentTools != nil {
 		if err := ca.agentTools.AutoConnectMCPServers(context.Background(), cfg.MCPServers); err != nil {
-			ca.Close()
 			return nil, err
 		}
 	}
@@ -1194,6 +1220,7 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 	}
 
 	ca.ActivateFileWriteObserver()
+	initSucceeded = true
 	return ca, nil
 }
 
@@ -1863,6 +1890,14 @@ func (ca *CovoAgent) Close() {
 	}
 	if ca.agentTools != nil {
 		ca.agentTools.CloseMCPConnections()
+	}
+	if ca.lspManager != nil {
+		ca.lspManager.Shutdown()
+	}
+	if ca.sandbox != nil {
+		if err := ca.sandbox.Close(); err != nil {
+			slog.Warn("close sandbox", "error", err)
+		}
 	}
 	if ca.rolloutRecorder != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

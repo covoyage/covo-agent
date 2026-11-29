@@ -58,6 +58,30 @@ func TestSpillWritesFileAndLineage(t *testing.T) {
 	}
 }
 
+func TestBuildSpillToolWithIndexerIsolatesInstances(t *testing.T) {
+	var calledA, calledB int
+	toolA := BuildSpillToolWithIndexer(t.TempDir(), func() string { return "a" }, func(_, _, _, _, _ string) error {
+		calledA++
+		return nil
+	})
+	toolB := BuildSpillToolWithIndexer(t.TempDir(), func() string { return "b" }, func(_, _, _, _, _ string) error {
+		calledB++
+		return nil
+	})
+	if _, err := toolA.Func(context.Background(), json.RawMessage(`{"text":"alpha"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if calledA != 1 || calledB != 0 {
+		t.Fatalf("spill indexer cross-talk: calledA=%d calledB=%d", calledA, calledB)
+	}
+	if _, err := toolB.Func(context.Background(), json.RawMessage(`{"text":"beta"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if calledA != 1 || calledB != 1 {
+		t.Fatalf("spill indexer cross-talk after B: calledA=%d calledB=%d", calledA, calledB)
+	}
+}
+
 func TestSpillListFiltersBySessionAndPurpose(t *testing.T) {
 	home := t.TempDir()
 

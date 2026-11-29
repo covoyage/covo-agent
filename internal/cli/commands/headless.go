@@ -22,22 +22,27 @@ import (
 )
 
 func RunHeadless(opts *headless.Options) {
-	// Flush buffered OTel spans before the process exits (log.Fatalf on the
-	// error paths bypasses defers, so those branches flush explicitly too).
+	if err := runHeadlessErr(opts); err != nil {
+		log.Fatalf("%v", err)
+	}
+}
+
+func runHeadlessErr(opts *headless.Options) error {
+	// Flush buffered OTel spans before the process exits.
 	defer telemetry.ShutdownOtel(context.Background())
 
 	cfg, err := cli.LoadNonInteractiveConfig("", opts.Trust)
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 	cli.RegisterCustomProviders(cfg)
 	shared.RegisterCustomModes(cfg)
 	if err := headless.ValidateOptions(opts); err != nil {
-		log.Fatalf("invalid headless options: %v", err)
+		return fmt.Errorf("invalid headless options: %w", err)
 	}
 	homeDir, err := cli.EnsureHomeDir()
 	if err != nil {
-		log.Fatalf("home dir: %v", err)
+		return fmt.Errorf("home dir: %w", err)
 	}
 
 	providerStr := cli.ResolveProvider(cfg)
@@ -49,12 +54,12 @@ func RunHeadless(opts *headless.Options) {
 
 	mode, err := agent.RequireMode(modeStr)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	llm, err := cli.BuildProvider(providerStr)
 	if err != nil {
-		log.Fatalf("build provider %q: %v", providerStr, err)
+		return fmt.Errorf("build provider %q: %w", providerStr, err)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logutil.ResolveLevel(slog.LevelError)}))
@@ -62,7 +67,7 @@ func RunHeadless(opts *headless.Options) {
 	yolo := opts.Yolo || os.Getenv("COVO_YOLO") == "1" || os.Getenv("COVO_YOLO") == "true"
 	permMode, extraRoots, err := applyCLIPermissionAndDirs(opts.Permission, opts.AddDir, workingDir, false, yolo)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	// --tools / --disallowed-tools hide tools from the model and hard-block
@@ -71,49 +76,37 @@ func RunHeadless(opts *headless.Options) {
 	if len(opts.Tools) > 0 || len(opts.DisallowedTools) > 0 {
 		toolNameFilter = headless.NewToolFilter(opts).IsAllowed
 	}
-	skillCfgGet, skillCfgSet := shared.SkillConfigFns(cfg)
 
 	outputSchema, err := headless.ParseOutputSchema(opts.OutputSchema)
 	if err != nil {
-		log.Fatalf("output schema: %v", err)
+		return fmt.Errorf("output schema: %w", err)
 	}
 	var responseFormat *agentcore.ResponseFormat
 	if outputSchema != nil {
 		responseFormat = agentcore.NewJSONSchemaResponseFormat("output", outputSchema)
 	}
 
-	covoAgent, err := agent.NewCovoAgent(agent.CovoAgentConfig{
-		Mode:                     mode,
-		Provider:                 llm,
-		ProviderName:             providerStr,
-		Model:                    modelStr,
-		WorkingDir:               workingDir,
-		HomeDir:                  homeDir,
-		Logger:                   logger,
-		ApprovalCfg:              shared.ApprovalConfigFromCLI(cfg, permMode == agent.PermissionFull),
-		ToolProfile:              shared.RuntimeState.ActiveProfile(),
-		ToolNameFilter:           toolNameFilter,
-		ThinkingCfg:              shared.ThinkingConfigFromCLI(cfg),
-		FrequencyPenalty:         shared.FrequencyPenaltyFromCLI(cfg),
-		PresencePenalty:          shared.PresencePenaltyFromCLI(cfg),
-		SystemPrompt:             opts.SystemPrompt,
-		AppendSystemPrompt:       opts.AppendSystemPrompt,
-		Auxiliary:                shared.AuxiliaryConfigFromCLI(cfg),
-		AuxiliaryProviderBuilder: cli.ResolveAuxiliaryProviderBuilder(),
-		SkillExtraDirs:           shared.SkillExtraDirs(cfg),
-		SkillDisabled:            shared.SkillDisabled(cfg),
-		SkillConfigGet:           skillCfgGet,
-		SkillConfigSet:           skillCfgSet,
-		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
-		ResponseFormat:           responseFormat,
-		ExtraWorkspaceRoots:      extraRoots,
-		ComputerUse:              shared.ComputerUseFromConfig(cfg),
-		ComputerUsePolicy:        shared.ComputerUsePolicyFromConfig(cfg),
-		BrowserPolicy:            shared.BrowserPolicyFromConfig(cfg),
-		Surface:                  agent.SurfaceExec,
-	})
+	agentCfg := agent.CovoAgentConfig{
+		Mode:                mode,
+		Provider:            llm,
+		ProviderName:        providerStr,
+		Model:               modelStr,
+		WorkingDir:          workingDir,
+		HomeDir:             homeDir,
+		Logger:              logger,
+		ApprovalCfg:         shared.ApprovalConfigFromCLI(cfg, permMode == agent.PermissionFull),
+		ToolProfile:         shared.RuntimeState.ActiveProfile(),
+		ToolNameFilter:      toolNameFilter,
+		SystemPrompt:        opts.SystemPrompt,
+		AppendSystemPrompt:  opts.AppendSystemPrompt,
+		ResponseFormat:      responseFormat,
+		ExtraWorkspaceRoots: extraRoots,
+		Surface:             agent.SurfaceExec,
+	}
+	shared.ApplyCommonAgentConfig(&agentCfg, cfg)
+	covoAgent, err := agent.NewCovoAgent(agentCfg)
 	if err != nil {
-		log.Fatalf("create agent: %v", err)
+		return fmt.Errorf("create agent: %w", err)
 	}
 	defer covoAgent.Close()
 
@@ -155,6 +148,7 @@ func RunHeadless(opts *headless.Options) {
 	// Handle SIGINT
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
 		select {
 		case <-sigCh:
@@ -201,10 +195,9 @@ func RunHeadless(opts *headless.Options) {
 		if writer != nil {
 			_ = writer.WriteError(err.Error())
 			_ = writer.WriteDone()
-			return
+			return nil
 		}
-		telemetry.ShutdownOtel(context.Background())
-		log.Fatalf("agent run: %v", err)
+		return fmt.Errorf("agent run: %w", err)
 	}
 
 	payload := result
@@ -215,10 +208,9 @@ func RunHeadless(opts *headless.Options) {
 			if writer != nil {
 				_ = writer.WriteError(msg)
 				_ = writer.WriteDone()
-				return
+				return nil
 			}
-			telemetry.ShutdownOtel(context.Background())
-			log.Fatalf("%s", msg)
+			return fmt.Errorf("%s", msg)
 		}
 	}
 
@@ -231,12 +223,12 @@ func RunHeadless(opts *headless.Options) {
 		if outputSchema != nil {
 			var parsed any
 			if unmarshalErr := json.Unmarshal([]byte(payload), &parsed); unmarshalErr != nil {
-				log.Fatalf("decode structured output: %v", unmarshalErr)
+				return fmt.Errorf("decode structured output: %w", unmarshalErr)
 			}
 			if encodeErr := enc.Encode(parsed); encodeErr != nil {
-				log.Fatalf("encode output: %v", encodeErr)
+				return fmt.Errorf("encode output: %w", encodeErr)
 			}
-			return
+			return nil
 		}
 		usage := covoAgent.Core().State().TotalUsage()
 		out := oneshotJSONResult{
@@ -250,7 +242,8 @@ func RunHeadless(opts *headless.Options) {
 			},
 		}
 		if encodeErr := enc.Encode(out); encodeErr != nil {
-			log.Fatalf("encode output: %v", encodeErr)
+			return fmt.Errorf("encode output: %w", encodeErr)
 		}
 	}
+	return nil
 }

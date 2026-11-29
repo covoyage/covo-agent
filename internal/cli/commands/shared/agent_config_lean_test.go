@@ -100,3 +100,47 @@ func TestRegisterCustomModes(t *testing.T) {
 		t.Fatal("custom mode definition was not registered")
 	}
 }
+
+func TestApplyCommonAgentConfigPropagatesPoliciesAndRespectsOverrides(t *testing.T) {
+	enabled := true
+	cfg := &cli.Config{
+		ComputerUse: &enabled,
+		ComputerUsePolicy: &cli.ComputerUsePolicyConfig{
+			DefaultAppAccess: "deny",
+			AllowedApps:      []string{"Notes"},
+		},
+		BrowserPolicy: &cli.BrowserPolicyConfig{
+			DefaultOriginPolicy: &cli.BrowserOriginPolicyConfig{Access: "deny"},
+		},
+		FileTools: &cli.FileToolsConfig{WorkspaceOnly: true},
+		Skills: &cli.SkillsConfig{
+			AdditionalDirs: []string{"/extra/skills"},
+			Disabled:       []string{"noisy"},
+		},
+	}
+
+	var dst agent.CovoAgentConfig
+	dst.Mode = agent.ModeCode
+	dst.SkillExtraDirs = []string{"/caller/skills"}
+	ApplyCommonAgentConfig(&dst, cfg)
+
+	if dst.ComputerUse == nil || !*dst.ComputerUse {
+		t.Fatal("ComputerUse was not propagated")
+	}
+	if dst.ComputerUsePolicy == nil || dst.ComputerUsePolicy.DefaultAppAccess != "deny" {
+		t.Fatalf("ComputerUsePolicy = %+v", dst.ComputerUsePolicy)
+	}
+	if dst.BrowserPolicy == nil || dst.BrowserPolicy.DefaultOriginPolicy == nil || dst.BrowserPolicy.DefaultOriginPolicy.Access != "deny" {
+		t.Fatalf("BrowserPolicy = %+v", dst.BrowserPolicy)
+	}
+	if !dst.WorkspaceOnly {
+		t.Fatal("WorkspaceOnly was not propagated")
+	}
+	if len(dst.SkillExtraDirs) != 1 || dst.SkillExtraDirs[0] != "/caller/skills" {
+		t.Fatalf("caller SkillExtraDirs override was clobbered: %v", dst.SkillExtraDirs)
+	}
+	if len(dst.SkillDisabled) != 1 || dst.SkillDisabled[0] != "noisy" {
+		t.Fatalf("SkillDisabled = %v", dst.SkillDisabled)
+	}
+}
+

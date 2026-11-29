@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/covoyage/covonaut/agentcore"
@@ -35,14 +36,24 @@ const spillLineageFile = "lineage.jsonl"
 // but is injected here to avoid a circular import.
 type SpillIndexer func(sessionID, name, purpose, content, spillPath string) error
 
-// spillIndexer is a package-level variable set by the extension during init.
-// It is intentionally not passed per-call to keep the tool constructor simple.
-var spillIndexer SpillIndexer
+// spillIndexer is an optional package-level fallback indexer for callers that
+// construct BuildSpillTool without passing a per-instance SpillIndexer.
+var (
+	spillIndexerMu sync.RWMutex
+	spillIndexer   SpillIndexer
+)
 
-// SetSpillIndexer sets the global indexer used by spill tools. Must be called
-// before any tool execution (typically during agent construction).
+// SetSpillIndexer sets the fallback global indexer used by BuildSpillTool.
 func SetSpillIndexer(idx SpillIndexer) {
+	spillIndexerMu.Lock()
 	spillIndexer = idx
+	spillIndexerMu.Unlock()
+}
+
+func getSpillIndexer() SpillIndexer {
+	spillIndexerMu.RLock()
+	defer spillIndexerMu.RUnlock()
+	return spillIndexer
 }
 
 // spillStorageDir returns the directory holding spilled artifacts. Spills are
@@ -57,12 +68,14 @@ func spillStorageDir(homeDir string) string {
 	return filepath.Join(homeDir, "spill")
 }
 
-// BuildSpillTool returns the spill tool, which stores a block of text to disk
-// and returns a path the agent can read back later. Use it to offload bulky
-// tool output, file dumps, or reference material that would otherwise bloat
-// the conversation context. Every spill records lineage metadata (session,
-// purpose, timestamp) visible via spill_list.
+// BuildSpillTool returns the spill tool using the fallback global indexer.
 func BuildSpillTool(homeDir string, sessionIDFn func() string) *agentcore.Tool {
+	return BuildSpillToolWithIndexer(homeDir, sessionIDFn, nil)
+}
+
+// BuildSpillToolWithIndexer returns the spill tool wired to a per-instance
+// SpillIndexer (falling back to the global indexer when idx is nil).
+func BuildSpillToolWithIndexer(homeDir string, sessionIDFn func() string, idx SpillIndexer) *agentcore.Tool {
 	dir := spillStorageDir(homeDir)
 	return &agentcore.Tool{
 		Name: "spill",
@@ -140,8 +153,12 @@ func BuildSpillTool(homeDir string, sessionIDFn func() string) *agentcore.Tool {
 
 			// Index into session FTS so session_search can find this spill.
 			// Best-effort: failure is non-fatal (the file still exists on disk).
-			if spillIndexer != nil {
-				_ = spillIndexer(sessionIDFor(sessionIDFn), params.Name, params.Purpose, params.Text, path)
+			activeIdx := idx
+			if activeIdx == nil {
+				activeIdx = getSpillIndexer()
+			}
+			if activeIdx != nil {
+				_ = activeIdx(sessionIDFor(sessionIDFn), params.Name, params.Purpose, params.Text, path)
 			}
 
 			return map[string]any{

@@ -309,6 +309,7 @@ func cmdMCPServe() {
 		SkillConfigSet:           skillCfgSet,
 		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
 	}
+	shared.ApplyCommonAgentConfig(&agentCfg, cfg)
 
 	if cli.HasProviderConfigured() {
 		llm, err := cli.BuildProvider(providerType)

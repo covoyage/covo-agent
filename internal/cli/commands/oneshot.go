@@ -19,15 +19,27 @@ import (
 )
 
 func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, jsonOutput bool, outputFormat, outputSchema, systemPrompt, appendSystemPrompt, permission string, addDir []string) {
+	exitCode, err := runOneshotErr(prompt, modeStr, providerStr, modelStr, yolo, trust, jsonOutput, outputFormat, outputSchema, systemPrompt, appendSystemPrompt, permission, addDir)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+func runOneshotErr(prompt, modeStr, providerStr, modelStr string, yolo, trust, jsonOutput bool, outputFormat, outputSchema, systemPrompt, appendSystemPrompt, permission string, addDir []string) (int, error) {
+	defer telemetry.ShutdownOtel(context.Background())
+
 	cfg, err := cli.LoadNonInteractiveConfig("", trust)
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		return 0, fmt.Errorf("load config: %w", err)
 	}
 	cli.RegisterCustomProviders(cfg)
 	shared.RegisterCustomModes(cfg)
 	homeDir, err := cli.EnsureHomeDir()
 	if err != nil {
-		log.Fatalf("home dir: %v", err)
+		return 0, fmt.Errorf("home dir: %w", err)
 	}
 
 	if providerStr == "" {
@@ -42,62 +54,50 @@ func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, json
 
 	mode, err := agent.RequireMode(modeStr)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return 0, err
 	}
 
 	llm, err := cli.BuildProvider(providerStr)
 	if err != nil {
-		log.Fatalf("build provider %q: %v", providerStr, err)
+		return 0, fmt.Errorf("build provider %q: %w", providerStr, err)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logutil.ResolveLevel(slog.LevelError)}))
 	workingDir, _ := os.Getwd()
 	permMode, extraRoots, err := applyCLIPermissionAndDirs(permission, addDir, workingDir, false, yolo)
 	if err != nil {
-		log.Fatalf("%v", err)
+		return 0, err
 	}
-	skillCfgGet, skillCfgSet := shared.SkillConfigFns(cfg)
 
 	schema, err := headless.ParseOutputSchema(outputSchema)
 	if err != nil {
-		log.Fatalf("output schema: %v", err)
+		return 0, fmt.Errorf("output schema: %w", err)
 	}
 	var responseFormat *agentcore.ResponseFormat
 	if schema != nil {
 		responseFormat = agentcore.NewJSONSchemaResponseFormat("output", schema)
 	}
 
-	covoAgent, err := agent.NewCovoAgent(agent.CovoAgentConfig{
-		Mode:                     mode,
-		Provider:                 llm,
-		ProviderName:             providerStr,
-		Model:                    modelStr,
-		WorkingDir:               workingDir,
-		HomeDir:                  homeDir,
-		Logger:                   logger,
-		ApprovalCfg:              shared.ApprovalConfigFromCLI(cfg, yolo),
-		ToolProfile:              shared.RuntimeState.ActiveProfile(),
-		ThinkingCfg:              shared.ThinkingConfigFromCLI(cfg),
-		FrequencyPenalty:         shared.FrequencyPenaltyFromCLI(cfg),
-		PresencePenalty:          shared.PresencePenaltyFromCLI(cfg),
-		SystemPrompt:             systemPrompt,
-		AppendSystemPrompt:       appendSystemPrompt,
-		Auxiliary:                shared.AuxiliaryConfigFromCLI(cfg),
-		AuxiliaryProviderBuilder: cli.ResolveAuxiliaryProviderBuilder(),
-		SkillExtraDirs:           shared.SkillExtraDirs(cfg),
-		SkillDisabled:            shared.SkillDisabled(cfg),
-		SkillConfigGet:           skillCfgGet,
-		SkillConfigSet:           skillCfgSet,
-		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
-		ResponseFormat:           responseFormat,
-		ExtraWorkspaceRoots:      extraRoots,
-		ComputerUse:              shared.ComputerUseFromConfig(cfg),
-		ComputerUsePolicy:        shared.ComputerUsePolicyFromConfig(cfg),
-		BrowserPolicy:            shared.BrowserPolicyFromConfig(cfg),
-		Surface:                  agent.SurfaceExec,
-	})
+	agentCfg := agent.CovoAgentConfig{
+		Mode:                mode,
+		Provider:            llm,
+		ProviderName:        providerStr,
+		Model:               modelStr,
+		WorkingDir:          workingDir,
+		HomeDir:             homeDir,
+		Logger:              logger,
+		ApprovalCfg:         shared.ApprovalConfigFromCLI(cfg, yolo),
+		ToolProfile:         shared.RuntimeState.ActiveProfile(),
+		SystemPrompt:        systemPrompt,
+		AppendSystemPrompt:  appendSystemPrompt,
+		ResponseFormat:      responseFormat,
+		ExtraWorkspaceRoots: extraRoots,
+		Surface:             agent.SurfaceExec,
+	}
+	shared.ApplyCommonAgentConfig(&agentCfg, cfg)
+	covoAgent, err := agent.NewCovoAgent(agentCfg)
 	if err != nil {
-		log.Fatalf("create agent: %v", err)
+		return 0, fmt.Errorf("create agent: %w", err)
 	}
 	defer covoAgent.Close()
 
@@ -109,21 +109,16 @@ func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, json
 	}
 
 	ctx := context.Background()
-	// Flush buffered OTel spans before the process exits; the fatal error
-	// path above already flushes explicitly.
-	defer telemetry.ShutdownOtel(context.Background())
 	result, err := covoAgent.RunDirect(ctx, prompt)
 	if err != nil {
-		telemetry.ShutdownOtel(context.Background())
-		log.Fatalf("agent run: %v", err)
+		return 0, fmt.Errorf("agent run: %w", err)
 	}
 
 	payload := result
 	if schema != nil {
 		payload = headless.ExtractJSONPayload(result)
 		if valErr := agentcore.ValidateJSON(schema, payload); valErr != nil {
-			telemetry.ShutdownOtel(context.Background())
-			log.Fatalf("structured output invalid: %v", valErr)
+			return 0, fmt.Errorf("structured output invalid: %w", valErr)
 		}
 	}
 
@@ -139,13 +134,12 @@ func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, json
 		if schema != nil {
 			var parsed any
 			if unmarshalErr := json.Unmarshal([]byte(payload), &parsed); unmarshalErr != nil {
-				log.Fatalf("decode structured output: %v", unmarshalErr)
+				return 0, fmt.Errorf("decode structured output: %w", unmarshalErr)
 			}
 			if encodeErr := enc.Encode(parsed); encodeErr != nil {
-				log.Fatalf("encode output: %v", encodeErr)
+				return 0, fmt.Errorf("encode output: %w", encodeErr)
 			}
-			exitCyberIfConfirmed(covoAgent, modeStr)
-			return
+			return cyberExitCode(covoAgent, modeStr), nil
 		}
 		usage := covoAgent.Core().State().TotalUsage()
 		out := oneshotJSONResult{
@@ -159,12 +153,12 @@ func runOneshot(prompt, modeStr, providerStr, modelStr string, yolo, trust, json
 			},
 		}
 		if encodeErr := enc.Encode(out); encodeErr != nil {
-			log.Fatalf("encode output: %v", encodeErr)
+			return 0, fmt.Errorf("encode output: %w", encodeErr)
 		}
 	default:
 		fmt.Print(payload)
 	}
-	exitCyberIfConfirmed(covoAgent, modeStr)
+	return cyberExitCode(covoAgent, modeStr), nil
 }
 
 type oneshotJSONResult struct {
@@ -180,20 +174,19 @@ type tokenInfo struct {
 	Total      int64 `json:"total"`
 }
 
-func exitCyberIfConfirmed(covoAgent *agent.CovoAgent, modeStr string) {
+func cyberExitCode(covoAgent *agent.CovoAgent, modeStr string) int {
 	mode, ok := agent.ParseMode(modeStr)
 	if !ok || !mode.IsCyberFamily() || covoAgent == nil {
-		return
+		return 0
 	}
 	cat := covoAgent.FindingCatalog()
 	if cat == nil {
-		return
+		return 0
 	}
 	n := 0
 	if report, err := cat.LoadReport(); err == nil && !report.FinishedAt.IsZero() {
 		if !report.Complete {
-			telemetry.ShutdownOtel(context.Background())
-			os.Exit(2)
+			return 2
 		}
 		n = report.Confirmed
 	} else if items, err := cat.ListFindings(); err == nil {
@@ -204,9 +197,9 @@ func exitCyberIfConfirmed(covoAgent *agent.CovoAgent, modeStr string) {
 		}
 	}
 	if n > 0 {
-		telemetry.ShutdownOtel(context.Background())
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func isTerminalFd(fd uintptr) bool {

@@ -524,6 +524,22 @@ func (s *ProcessStore) Kill(id string) map[string]any {
 	return result
 }
 
+// Close terminates all still-running background processes managed by the store.
+func (s *ProcessStore) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	ids := make([]string, 0, len(s.running))
+	for id := range s.running {
+		ids = append(ids, id)
+	}
+	s.mu.RUnlock()
+	for _, id := range ids {
+		s.Kill(id)
+	}
+}
+
 func (s *ProcessStore) WriteStdin(id string, data string) map[string]any {
 	session := s.Get(id)
 	if session == nil {

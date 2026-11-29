@@ -196,3 +196,36 @@ func TestComputerUseSafetyBlocksDangerousKeysTextAndApps(t *testing.T) {
 	}
 }
 
+func TestComputerUseFrameStoreIsolatedPerToolInstance(t *testing.T) {
+	prevCap := captureScreenshotFn
+	prevDisp := captureLogicalDisplaySizeFn
+	t.Cleanup(func() {
+		captureScreenshotFn = prevCap
+		captureLogicalDisplaySizeFn = prevDisp
+	})
+	captureScreenshotFn = func(path string) (int, int, error) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return 0, 0, err
+		}
+		return 100, 100, os.WriteFile(path, []byte("stub"), 0600)
+	}
+	captureLogicalDisplaySizeFn = func() (int, int, bool) { return 100, 100, true }
+
+	storeA := &computerFrameStore{}
+	storeB := &computerFrameStore{}
+	toolA := buildComputerUseToolWithStore(nil, storeA)
+	toolB := buildComputerUseToolWithStore(nil, storeB)
+
+	gotA, err := toolA.Func(context.Background(), json.RawMessage(`{"action":"screenshot"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idA := gotA.(map[string]any)["frame_id"].(string)
+
+	// toolB has not taken a screenshot yet — it must NOT see toolA's frame.
+	if _, err := toolB.Func(context.Background(), json.RawMessage(`{"action":"click","x":1,"y":2,"frame_id":"`+idA+`"}`)); err == nil || err.Error() != "screenshot first" {
+		t.Fatalf("toolB saw toolA's frame: %v", err)
+	}
+}
+
+

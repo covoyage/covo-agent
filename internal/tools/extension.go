@@ -485,12 +485,15 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 	provider := agentCfg.Provider
 	model := agentCfg.Model
 
-	// Wire spill → FTS indexer so spills become session_search results.
+	// Wire spill → FTS indexer per extension instance so concurrent agents or
+	// subagents never overwrite each other's indexer or write to a closed DB.
+	var localSpillIndexer SpillIndexer
 	if e.ftsSearcher != nil {
-		SetSpillIndexer(func(sessionID, name, purpose, content, spillPath string) error {
+		searcher := e.ftsSearcher
+		localSpillIndexer = func(sessionID, name, purpose, content, spillPath string) error {
 			const previewLen = 2000
-			return e.ftsSearcher.IndexSpill(sessionID, name, purpose, content, spillPath, previewLen)
-		})
+			return searcher.IndexSpill(sessionID, name, purpose, content, spillPath, previewLen)
+		}
 	}
 
 	e.swarmOrch = toolswarm.NewSwarmOrchestrator(e.spawnRunner, e.subagentRunner, func() []string {
@@ -598,12 +601,12 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 		// Batch 9b: ask_user (structured questions with options + default)
 		buildAskUserQuestionTool(e.askQuestion),
 		// Batch 9c: spill (explicit result offload with lineage) + spill_list
-		BuildSpillTool(e.homeDir, func() string {
+		BuildSpillToolWithIndexer(e.homeDir, func() string {
 			if e.sessionIDFn != nil {
 				return e.sessionIDFn()
 			}
 			return ""
-		}),
+		}, localSpillIndexer),
 		BuildSpillListTool(e.homeDir, func() string {
 			if e.sessionIDFn != nil {
 				return e.sessionIDFn()
@@ -682,7 +685,7 @@ func (e *Extension) Init(_ context.Context, agent *agentcore.Agent) error {
 		toolsmemory.BuildMemoryDreamStatsTool(e.dreamCycle),
 		toolsworktree.BuildEnterWorktreeTool(e.worktreeMgr),
 		toolsworktree.BuildExitWorktreeTool(e.worktreeMgr),
-		buildComputerUseToolWithPolicy(e.computerUsePolicy),
+		buildComputerUseToolWithStore(e.computerUsePolicy, &computerFrameStore{}),
 
 		// Batch 21: hardware (registered below on Linux)
 		toolssubagent.BuildInterruptAgentTool(e.subagentReg),
@@ -937,6 +940,9 @@ func (e *Extension) processIntake(ctx context.Context) error {
 func (e *Extension) Dispose() error {
 	if e.intakeCancel != nil {
 		e.intakeCancel()
+	}
+	if e.processStore != nil {
+		e.processStore.Close()
 	}
 	if e.ftsSearcher != nil {
 		e.ftsSearcher.Close()

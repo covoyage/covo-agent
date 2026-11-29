@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -214,12 +215,23 @@ func PreprocessContextReferences(message string, cwd string, contextLength int64
 // problemsProvider is set by CovoAgent during initialization to provide
 // LSP workspace diagnostics for @problems references. When nil, @problems
 // falls back to a graceful "not available" message.
-var problemsProvider func(cwd string) string
+var (
+	problemsProviderMu sync.RWMutex
+	problemsProvider   func(cwd string) string
+)
 
 // SetProblemsProvider installs the LSP diagnostic provider for @problems.
-// Called once during CovoAgent initialization.
+// Called once during root CovoAgent initialization.
 func SetProblemsProvider(f func(cwd string) string) {
+	problemsProviderMu.Lock()
 	problemsProvider = f
+	problemsProviderMu.Unlock()
+}
+
+func getProblemsProvider() func(cwd string) string {
+	problemsProviderMu.RLock()
+	defer problemsProviderMu.RUnlock()
+	return problemsProvider
 }
 
 func expandReference(ref ContextReference, cwd string) (string, string) {
@@ -402,10 +414,11 @@ func expandFolderReference(ref ContextReference, cwd string) (string, string) {
 }
 
 func expandProblemsReference(ref ContextReference, cwd string) (string, string) {
-	if problemsProvider == nil {
+	provider := getProblemsProvider()
+	if provider == nil {
 		return fmt.Sprintf("%s: LSP problems not available (no language server configured)", ref.Raw), ""
 	}
-	content := problemsProvider(cwd)
+	content := provider(cwd)
 	if content == "" {
 		content = "(no problems detected in workspace)"
 	}

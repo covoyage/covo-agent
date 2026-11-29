@@ -69,7 +69,7 @@ func runCronPrompt(ctx context.Context, job *tools.CronJob) (string, error) {
 			strings.Join(job.Skills, ", "))
 	}
 
-	covoAgent, err := agent.NewCovoAgent(agent.CovoAgentConfig{
+	agentCfg := agent.CovoAgentConfig{
 		Mode:                     mode,
 		Provider:                 llm,
 		ProviderName:             providerStr,
@@ -89,7 +89,9 @@ func runCronPrompt(ctx context.Context, job *tools.CronJob) (string, error) {
 		ToolNameFilter:           toolNameFilter,
 		AppendSystemPrompt:       appendSystemPrompt,
 		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(mode)),
-	})
+	}
+	shared.ApplyCommonAgentConfig(&agentCfg, cfg)
+	covoAgent, err := agent.NewCovoAgent(agentCfg)
 	if err != nil {
 		return "", fmt.Errorf("create agent: %w", err)
 	}

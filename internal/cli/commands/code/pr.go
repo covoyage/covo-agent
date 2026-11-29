@@ -2,6 +2,7 @@ package code
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -205,7 +207,9 @@ func cmdPRCreate(args []string) {
 		payloadBytes, _ := json.Marshal(payload)
 
 		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls", owner, repo)
-		req, err := http.NewRequest("POST", apiURL, bytes.NewReader(payloadBytes))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(payloadBytes))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error creating request: %v\n", err)
 			os.Exit(1)
@@ -214,7 +218,8 @@ func cmdPRCreate(args []string) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/vnd.github+json")
 
-		resp, err := http.DefaultClient.Do(req)
+		httpClient := &http.Client{Timeout: 30 * time.Second}
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error creating PR: %v\n", err)
 			os.Exit(1)

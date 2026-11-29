@@ -247,10 +247,17 @@ var captureScreenshotFn = captureScreenshotDefault
 var captureLogicalDisplaySizeFn = captureLogicalDisplaySizeDefault
 
 func buildComputerUseTool() *agentcore.Tool {
-	return buildComputerUseToolWithPolicy(nil)
+	return buildComputerUseToolWithStore(nil, computerFrames)
 }
 
 func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
+	return buildComputerUseToolWithStore(policy, computerFrames)
+}
+
+func buildComputerUseToolWithStore(policy *ComputerUsePolicy, frames *computerFrameStore) *agentcore.Tool {
+	if frames == nil {
+		frames = &computerFrameStore{}
+	}
 	return &agentcore.Tool{
 		Name: "computer_use",
 		Description: strings.Join([]string{
@@ -302,14 +309,14 @@ func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
 			}
 			switch p.Action {
 			case "screenshot":
-				return takeScreenshot()
+				return takeScreenshotWithStore(frames)
 			case "inspect_ui":
 				if p.App != "" {
 					if err := policy.CheckApp(p.App); err != nil {
 						return nil, err
 					}
 				}
-				return inspectUI(p.App, p.MaxElements, computerFrames.latest())
+				return inspectUI(p.App, p.MaxElements, frames.latest())
 			case "wait":
 				return computerWait(p.MS)
 			case "list_apps":
@@ -325,7 +332,7 @@ func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
 				}
 				return focusApp(p.App)
 			case "click":
-				frame, err := computerFrames.require(p.FrameID)
+				frame, err := frames.require(p.FrameID)
 				if err != nil {
 					return nil, err
 				}
@@ -334,7 +341,7 @@ func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
 			case "scroll":
 				return scroll(p.Amount)
 			case "drag":
-				frame, err := computerFrames.require(p.FrameID)
+				frame, err := frames.require(p.FrameID)
 				if err != nil {
 					return nil, err
 				}
@@ -357,7 +364,7 @@ func buildComputerUseToolWithPolicy(policy *ComputerUsePolicy) *agentcore.Tool {
 				}
 				return setVal(p.Value)
 			case "secondary_action":
-				frame, err := computerFrames.require(p.FrameID)
+				frame, err := frames.require(p.FrameID)
 				if err != nil {
 					return nil, err
 				}
@@ -398,6 +405,10 @@ func parseComputerUseArgs(args json.RawMessage) (computerUseArgs, error) {
 }
 
 func takeScreenshot() (any, error) {
+	return takeScreenshotWithStore(computerFrames)
+}
+
+func takeScreenshotWithStore(frames *computerFrameStore) (any, error) {
 	dir := filepath.Join(os.TempDir(), "covo-computer")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("screenshot dir: %w", err)
@@ -418,7 +429,7 @@ func takeScreenshot() (any, error) {
 			scaleX, scaleY = sx, sy
 		}
 	}
-	computerFrames.set(computerFrame{
+	frames.set(computerFrame{
 		ID:            id,
 		Path:          path,
 		Width:         w,

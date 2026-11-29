@@ -112,7 +112,7 @@ Be direct and focus on meaningful problems.`)
 	workingDir, _ := os.Getwd()
 	skillCfgGet, skillCfgSet := shared.SkillConfigFns(cfg)
 
-	covoAgent, err := agent.NewCovoAgent(agent.CovoAgentConfig{
+	agentCfg := agent.CovoAgentConfig{
 		Mode:                     agent.ModeCode,
 		Provider:                 llm,
 		ProviderName:             providerType,
@@ -132,7 +132,9 @@ Be direct and focus on meaningful problems.`)
 		SkillConfigGet:           skillCfgGet,
 		SkillConfigSet:           skillCfgSet,
 		LeanTools:                shared.LeanToolsEnabledFor(cfg, string(agent.ModeCode)),
-	})
+	}
+	shared.ApplyCommonAgentConfig(&agentCfg, cfg)
+	covoAgent, err := agent.NewCovoAgent(agentCfg)
 	if err != nil {
 		return fmt.Errorf("create agent: %w", err)
 	}

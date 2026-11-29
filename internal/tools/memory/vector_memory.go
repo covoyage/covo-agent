@@ -16,6 +16,8 @@ import (
 	"github.com/covoyage/covonaut/agentcore"
 )
 
+var vectorEmbeddingHTTPClient = &http.Client{Timeout: 35 * time.Second}
+
 // VectorMem provides file-based semantic memory using embedding + cosine similarity.
 type VectorMem struct {
 	docDir string
@@ -224,7 +226,7 @@ func getEmbedding(text string) ([]float64, error) {
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := vectorEmbeddingHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

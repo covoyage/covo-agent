@@ -497,11 +497,61 @@ func (s *interactiveSession) wireFooter() {
 		return pal.Dim.Render(txt)
 	})
 
+	s.stickyFooter.SetTodoStore(func() []agentui.TodoItem {
+		ca := s.agentRuntime.Current()
+		if ca == nil {
+			return nil
+		}
+		todos := ca.TodoStore().Read()
+		items := make([]agentui.TodoItem, 0, len(todos))
+		for _, t := range todos {
+			items = append(items, agentui.TodoItem{
+				ID:       t.ID,
+				Content:  t.Content,
+				Status:   string(t.Status),
+				Priority: t.Priority,
+			})
+		}
+		return items
+	})
+	s.stickyFooter.SetPlanStore(func() []agentui.PlanItem {
+		ca := s.agentRuntime.Current()
+		if ca == nil {
+			return nil
+		}
+		steps, _ := ca.PlanStore().Read()
+		items := make([]agentui.PlanItem, 0, len(steps))
+		for _, step := range steps {
+			items = append(items, agentui.PlanItem{
+				Step:   step.Step,
+				Status: string(step.Status),
+			})
+		}
+		return items
+	})
+	s.stickyFooter.SetSubagentsProvider(func() []agentui.FooterSubagent {
+		ca := s.agentRuntime.Current()
+		if ca == nil {
+			return nil
+		}
+		entries := ca.SubagentViews().List()
+		out := make([]agentui.FooterSubagent, 0, len(entries))
+		for _, e := range entries {
+			out = append(out, agentui.FooterSubagent{
+				ID:     e.ID(),
+				Task:   e.Task(),
+				Status: e.Status(),
+				Live:   e.Live(),
+			})
+		}
+		return out
+	})
+
 	s.app.SetFooter(s.stickyFooter)
 }
 
-// pumpFooterStatus periodically refreshes the footer: git branch, todo store,
-// context usage, and background task count.
+// pumpFooterStatus periodically refreshes the footer: git branch, context
+// usage, and background task count.
 func (s *interactiveSession) pumpFooterStatus() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -513,55 +563,6 @@ func (s *interactiveSession) pumpFooterStatus() {
 		case <-ticker.C:
 			branch := s.gitTracker.Branch()
 			s.stickyFooter.SetGitBranch(branch)
-			s.stickyFooter.SetTodoStore(func() []agentui.TodoItem {
-				ca := s.agentRuntime.Current()
-				if ca == nil {
-					return nil
-				}
-				todos := ca.TodoStore().Read()
-				items := make([]agentui.TodoItem, 0, len(todos))
-				for _, t := range todos {
-					items = append(items, agentui.TodoItem{
-						ID:       t.ID,
-						Content:  t.Content,
-						Status:   string(t.Status),
-						Priority: t.Priority,
-					})
-				}
-				return items
-			})
-			s.stickyFooter.SetPlanStore(func() []agentui.PlanItem {
-				ca := s.agentRuntime.Current()
-				if ca == nil {
-					return nil
-				}
-				steps, _ := ca.PlanStore().Read()
-				items := make([]agentui.PlanItem, 0, len(steps))
-				for _, step := range steps {
-					items = append(items, agentui.PlanItem{
-						Step:   step.Step,
-						Status: string(step.Status),
-					})
-				}
-				return items
-			})
-			s.stickyFooter.SetSubagentsProvider(func() []agentui.FooterSubagent {
-				ca := s.agentRuntime.Current()
-				if ca == nil {
-					return nil
-				}
-				entries := ca.SubagentViews().List()
-				out := make([]agentui.FooterSubagent, 0, len(entries))
-				for _, e := range entries {
-					out = append(out, agentui.FooterSubagent{
-						ID:     e.ID(),
-						Task:   e.Task(),
-						Status: e.Status(),
-						Live:   e.Live(),
-					})
-				}
-				return out
-			})
 
 			ca := s.agentRuntime.Current()
 			if ca != nil {

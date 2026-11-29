@@ -262,3 +262,21 @@ func TestProcessWaitContextCancelsPromptlyAndPollReportsDraining(t *testing.T) {
 		t.Fatalf("WaitContext did not cancel promptly: res=%+v err=%v elapsed=%v", res, err, time.Since(start))
 	}
 }
+
+func TestProcessStoreCloseTerminatesRunningProcesses(t *testing.T) {
+	store := NewProcessStore()
+	session, err := store.Spawn("sleep 30", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("Spawn failed: %v", err)
+	}
+	store.Close()
+
+	res, err := store.WaitContext(context.Background(), session.ID, 5)
+	if err != nil {
+		t.Fatalf("WaitContext after Close: %v", err)
+	}
+	if res["status"] != "exited" {
+		t.Fatalf("expected process exited after Close(), got %+v", res)
+	}
+}
+
