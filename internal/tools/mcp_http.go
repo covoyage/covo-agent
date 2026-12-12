@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,7 +58,7 @@ func newHTTPClient(ctx context.Context, endpoint string, headers map[string]stri
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	c := &httpClient{
 		endpoint:        strings.TrimRight(endpoint, "/"),
-		httpCli:         &http.Client{Timeout: 120 * time.Second},
+		httpCli:         newMCPHTTPClient(),
 		headers:         headers,
 		sessionCtx:      sessionCtx,
 		sessionCancel:   sessionCancel,
@@ -69,6 +70,44 @@ func newHTTPClient(ctx context.Context, endpoint string, headers map[string]stri
 		return nil, err
 	}
 	return c, nil
+}
+
+func newMCPHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return nil
+			}
+			if !mcpSameOrigin(via[len(via)-1].URL, req.URL) {
+				return fmt.Errorf("MCP HTTP redirect to a different origin is not allowed")
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("MCP HTTP stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+}
+
+func mcpSameOrigin(first, second *url.URL) bool {
+	if first == nil || second == nil {
+		return false
+	}
+	normalize := func(value *url.URL) (string, string, string, bool) {
+		if value.Hostname() == "" || value.Opaque != "" {
+			return "", "", "", false
+		}
+		scheme := strings.ToLower(value.Scheme)
+		port := value.Port()
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			port = ""
+		}
+		return scheme, strings.ToLower(value.Hostname()), port, true
+	}
+	firstScheme, firstHost, firstPort, firstOK := normalize(first)
+	secondScheme, secondHost, secondPort, secondOK := normalize(second)
+	return firstOK && secondOK && firstScheme == secondScheme && firstHost == secondHost && firstPort == secondPort
 }
 
 func (c *httpClient) urlRouter() *mcpURLRouter {

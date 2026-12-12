@@ -81,11 +81,11 @@ type interactiveSession struct {
 	lastSteeredAt   atomic.Int64
 	userInterrupted atomic.Bool
 	turnMu          sync.Mutex
-	turnActive    *turnReservation
-	wakeScope     string
-	wakeOwner     toolssubagent.SpawnOrigin
-	wakeStopped   bool
-	turnClosed    bool
+	turnActive      *turnReservation
+	wakeScope       string
+	wakeOwner       toolssubagent.SpawnOrigin
+	wakeStopped     bool
+	turnClosed      bool
 
 	// Subagent view state: which sub-agent transcript panel is open ("" = none).
 	subagentViewMu     sync.Mutex
@@ -93,11 +93,11 @@ type interactiveSession struct {
 	subagentViewClose  func()
 	// Pending composer text-reply channel for TUI-routed ask_user / handoff
 	// prompts (avoids reading os.Stdin while TUI raw mode owns it).
-	textReplyMu        sync.Mutex
-	textReplyCh        chan string
-	pasteStore         *agentui.PasteStore
-	composerDrafts     map[string]component.EditorDraft
-	restoredMessages   []agentcore.Message
+	textReplyMu      sync.Mutex
+	textReplyCh      chan string
+	pasteStore       *agentui.PasteStore
+	composerDrafts   map[string]component.EditorDraft
+	restoredMessages []agentcore.Message
 }
 
 func (s *interactiveSession) currentSessionID() string {
@@ -434,7 +434,10 @@ func (s *interactiveSession) run() {
 	// Initialized early so it's available to the SlashContext and hotkeys.
 	s.changedFiles = NewChangedFilesTracker(covoAgent.Core())
 
-	s.openOrResumeSession(covoAgent)
+	if err := s.openOrResumeSession(covoAgent); err != nil {
+		_ = s.app.Stop()
+		log.Fatalf("open session: %v", err)
+	}
 	s.bindPromptQueue(covoAgent.SessionManager().CurrentID())
 	defer func() {
 		s.turnMu.Lock()
@@ -566,7 +569,7 @@ func chatHistoryTheme() chat.ChatHistoryTheme {
 	return th
 }
 
-func (s *interactiveSession) openOrResumeSession(covoAgent *agent.CovoAgent) {
+func (s *interactiveSession) openOrResumeSession(covoAgent *agent.CovoAgent) error {
 	sessionMgr := covoAgent.SessionManager()
 	ctx := context.Background()
 	switch {
@@ -577,23 +580,28 @@ func (s *interactiveSession) openOrResumeSession(covoAgent *agent.CovoAgent) {
 	case s.opts.Continue:
 		id, err := sessionMgr.LatestSessionID(ctx, s.workingDir)
 		if err != nil {
-			log.Printf("lookup latest session: %v", err)
+			return fmt.Errorf("lookup latest session: %w", err)
 		}
 		if id != "" {
 			if err := sessionMgr.ResumeSession(ctx, id); err != nil {
-				log.Printf("resume latest session: %v", err)
+				return fmt.Errorf("resume latest session: %w", err)
 			}
-		} else {
-			sessionMgr.EnsureCurrentSession(ctx, s.workingDir)
+		} else if err := sessionMgr.EnsureCurrentSession(ctx, s.workingDir); err != nil {
+			return err
 		}
 	default:
-		sessionMgr.EnsureCurrentSession(ctx, s.workingDir)
+		if err := sessionMgr.EnsureCurrentSession(ctx, s.workingDir); err != nil {
+			return err
+		}
 	}
-	_ = sessionMgr.EnsureSessionRow(ctx, sessionMgr.CurrentID(), s.workingDir)
+	if err := sessionMgr.EnsureSessionRow(ctx, sessionMgr.CurrentID(), s.workingDir); err != nil {
+		return fmt.Errorf("ensure session row: %w", err)
+	}
 	if snap, err := sessionMgr.LoadSession(ctx, sessionMgr.CurrentID()); err == nil && len(snap.Messages) > 0 {
 		covoAgent.Core().State().Restore(snap)
 		s.restoredMessages = snap.Messages
 	}
+	return nil
 }
 
 func (s *interactiveSession) showTurnFollowUps() {

@@ -6,6 +6,7 @@
 package evolution
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -340,7 +341,7 @@ type SessionReviewer interface {
 	//   - Personal details for the persona model
 	//   - Repeatable patterns for skill creation
 	//   - User preferences for memory
-	SpawnReview(conversation []map[string]any)
+	SpawnReview(ctx context.Context, conversation []map[string]any)
 }
 
 // PersonaManager manages the user persona lifecycle.

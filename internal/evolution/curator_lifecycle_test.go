@@ -1,11 +1,33 @@
 package evolution
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+type contextRecordingReviewer struct {
+	ctx context.Context
+}
+
+func (r *contextRecordingReviewer) SpawnReview(ctx context.Context, _ []map[string]any) {
+	r.ctx = ctx
+}
+
+func TestCuratorOnSessionEndPassesParentContext(t *testing.T) {
+	curator := NewCurator(t.TempDir(), nil, CuratorConfig{}, nil)
+	reviewer := &contextRecordingReviewer{}
+	curator.SetReviewer(reviewer)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	curator.OnSessionEnd(ctx, []map[string]any{{"role": "user"}}, nil)
+	curator.Wait()
+	if reviewer.ctx != ctx {
+		t.Fatal("reviewer did not receive the session context")
+	}
+}
 
 func TestCuratorDoesNotAgeBundledSkills(t *testing.T) {
 	skillsDir := filepath.Join(t.TempDir(), "skills")

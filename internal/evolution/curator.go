@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/covoyage/covo-agent/internal/safego"
@@ -36,6 +37,7 @@ type Curator struct {
 	enableExtraction bool
 	enableNudge      bool
 	sessionCount     int
+	wg               sync.WaitGroup
 }
 
 type CuratorConfig struct {
@@ -123,21 +125,23 @@ func (c *Curator) NudgeSystemRef() *NudgeSystem {
 
 // OnSessionEnd should be called after each session completes to trigger
 // extraction analysis and nudge evaluation.
-func (c *Curator) OnSessionEnd(trajectory []map[string]any, llmCall func(ctx context.Context, systemPrompt, userPrompt string) (string, error)) {
+func (c *Curator) OnSessionEnd(ctx context.Context, trajectory []map[string]any, llmCall func(ctx context.Context, systemPrompt, userPrompt string) (string, error)) {
 	c.sessionCount++
 
 	// Trigger the BackgroundReviewer if wired (uses mature review prompts)
 	if c.reviewer != nil && len(trajectory) > 0 {
-		c.reviewer.SpawnReview(trajectory)
+		c.reviewer.SpawnReview(ctx, trajectory)
 	}
 
 	// Attempt skill extraction if enabled and trajectory is meaningful
 	if c.enableExtraction && c.extractor != nil && len(trajectory) > 0 && llmCall != nil {
+		c.wg.Add(1)
 		safego.SafeGo(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer c.wg.Done()
+			extractCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 			defer cancel()
 
-			candidate, err := c.extractor.AnalyzeTrajectory(ctx, trajectory, llmCall)
+			candidate, err := c.extractor.AnalyzeTrajectory(extractCtx, trajectory, llmCall)
 			if err != nil {
 				c.logger.Warn("curator: skill extraction failed", "error", err)
 				return
@@ -162,7 +166,9 @@ func (c *Curator) OnSessionEnd(trajectory []map[string]any, llmCall func(ctx con
 
 	// Evaluate nudges if enabled
 	if c.enableNudge && c.nudgeSystem != nil {
+		c.wg.Add(1)
 		safego.SafeGo(func() {
+			defer c.wg.Done()
 			nudges := c.nudgeSystem.Tick(c.sessionCount)
 			for _, n := range nudges {
 				c.logger.Info("curator: nudge generated",
@@ -173,6 +179,10 @@ func (c *Curator) OnSessionEnd(trajectory []map[string]any, llmCall func(ctx con
 			}
 		}, c.logger)
 	}
+}
+
+func (c *Curator) Wait() {
+	c.wg.Wait()
 }
 
 // createSkillFromCandidate persists a high-confidence extraction candidate as a real skill.
@@ -225,6 +235,9 @@ func (c *Curator) Start(ctx context.Context) {
 		"archive_after", c.archiveAfter,
 	)
 
+	if ctx.Err() != nil {
+		return
+	}
 	c.run()
 
 	ticker := time.NewTicker(c.interval)

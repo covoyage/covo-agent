@@ -112,6 +112,43 @@ func TestCloseKeepsSessionWithQueuedPrompts(t *testing.T) {
 	}
 }
 
+func TestNewSessionPersistenceFailureKeepsCurrentSession(t *testing.T) {
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	current, err := mgr.NewSession(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DB().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.NewSession(ctx, t.TempDir()); err == nil {
+		t.Fatal("expected session persistence error")
+	}
+	if got := mgr.CurrentID(); got != current {
+		t.Fatalf("current session changed after persistence failure: got %q, want %q", got, current)
+	}
+}
+
+func TestEnsureCurrentSessionReturnsPersistenceFailure(t *testing.T) {
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DB().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsureCurrentSession(context.Background(), t.TempDir()); err == nil {
+		t.Fatal("expected session persistence error")
+	}
+	if got := mgr.CurrentID(); got != "" {
+		t.Fatalf("failed session creation published id %q", got)
+	}
+}
+
 func containsStr(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || indexOf(s, substr) >= 0)
 }

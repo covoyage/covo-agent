@@ -75,10 +75,12 @@ func (m *Manager) WithCurrentIdentity(id string, version uint64, publish func() 
 
 func (m *Manager) NewSession(ctx context.Context, cwd string) (string, error) {
 	sessionID := generateSessionID()
-	m.SetCurrentSessionID(sessionID)
 	if m.store != nil {
-		_ = m.store.EnsureSession(ctx, sessionID, normalizeSessionCwd(cwd))
+		if err := m.store.EnsureSession(ctx, sessionID, normalizeSessionCwd(cwd)); err != nil {
+			return "", fmt.Errorf("create session: %w", err)
+		}
 	}
+	m.SetCurrentSessionID(sessionID)
 	return sessionID, nil
 }
 
@@ -124,12 +126,12 @@ func (m *Manager) LatestSessionID(ctx context.Context, cwd string) (string, erro
 }
 
 // EnsureCurrentSession creates a session if none is active. Used at startup.
-func (m *Manager) EnsureCurrentSession(ctx context.Context, cwd string) {
+func (m *Manager) EnsureCurrentSession(ctx context.Context, cwd string) error {
 	if m.CurrentID() != "" {
-		return
+		return nil
 	}
-	id, _ := m.NewSession(ctx, cwd)
-	_ = id
+	_, err := m.NewSession(ctx, cwd)
+	return err
 }
 
 // SetCurrentSessionID sets the current session ID without creating a new session.

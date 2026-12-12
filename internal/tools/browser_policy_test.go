@@ -57,6 +57,21 @@ func TestBrowserPolicyPrecedenceAndActions(t *testing.T) {
 	}
 }
 
+func TestBrowserPolicyFailsClosedWithoutCurrentOrigin(t *testing.T) {
+	ext := NewBrowserToolsExtension(builtin.ExtensionConfig{Browser: &builtin.BrowserToolConfig{}}, nil, BrowserOptions{Policy: &BrowserPolicyConfig{}})
+	if err := ext.checkBrowserOriginURL(""); err == nil {
+		t.Fatal("empty current URL was accepted")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ext.checkCurrentOrigin(ctx); err == nil || !strings.Contains(err.Error(), "cannot determine current origin") {
+		t.Fatalf("unavailable current URL did not fail closed: %v", err)
+	}
+	if err := NewBrowserToolsExtension(builtin.ExtensionConfig{Browser: &builtin.BrowserToolConfig{}}, nil).checkBrowserOriginURL(""); err != nil {
+		t.Fatalf("empty policy changed behavior: %v", err)
+	}
+}
+
 func TestBrowserToolsExtensionEnforcesNavigateOriginPolicyBeforeBoot(t *testing.T) {
 	ext := NewBrowserToolsExtension(
 		builtin.ExtensionConfig{

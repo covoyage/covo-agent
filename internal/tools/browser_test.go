@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,6 +386,172 @@ func TestBrowserControlledPage(t *testing.T) {
 		t.Fatal("browser close did not release the page")
 	}
 	invoke(map[string]any{"action": "navigate", "url": server.URL, "headed": false})
+}
+
+func TestBrowserRedirectOriginPolicy(t *testing.T) {
+	if _, err := builtin.FindChrome(); err != nil {
+		t.Skip("Chrome unavailable: ", err)
+	}
+	t.Setenv("AGENT_BROWSER_ENABLED", "false")
+	t.Setenv("AGENT_BROWSER_PATH", "")
+	var deniedRequests atomic.Int32
+	denied := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		deniedRequests.Add(1)
+		_, _ = writer.Write([]byte("denied origin"))
+	}))
+	defer denied.Close()
+	allowed := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/html")
+		if request.URL.Path == "/redirect" {
+			http.Redirect(writer, request, denied.URL, http.StatusFound)
+			return
+		}
+		_, _ = fmt.Fprintf(writer, `<html><body><button id="go" onclick="location.href='%s'">go</button></body></html>`, denied.URL)
+	}))
+	defer allowed.Close()
+	core := agentcore.New(agentcore.Config{})
+	defer core.Close()
+	ext := NewBrowserToolsExtension(builtin.ExtensionConfig{Browser: &builtin.BrowserToolConfig{Headless: true, AllowPrivate: true}}, nil, BrowserOptions{Policy: &BrowserPolicyConfig{
+		DefaultOriginPolicy: &BrowserOriginPolicy{Access: "deny"},
+		Origins:             map[string]BrowserOriginPolicy{allowed.URL: {Access: "allow"}},
+	}})
+	defer ext.Dispose()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := ext.Init(ctx, core); err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(input map[string]any) (any, error) {
+		raw, _ := json.Marshal(input)
+		return ext.run(ctx, raw)
+	}
+	if _, err := invoke(map[string]any{"action": "navigate", "url": allowed.URL + "/redirect"}); err == nil || !strings.Contains(err.Error(), "ERR_ACCESS_DENIED") {
+		t.Fatalf("redirect to denied origin was not rejected: %v", err)
+	}
+	if deniedRequests.Load() != 0 {
+		t.Fatal("denied redirect reached the destination")
+	}
+	if _, err := invoke(map[string]any{"action": "navigate", "url": allowed.URL}); err != nil {
+		t.Fatal(err)
+	}
+	_, clickErr := invoke(map[string]any{"action": "click", "ref": "@e1"})
+	if deniedRequests.Load() != 0 {
+		t.Fatal("click navigation reached the denied destination")
+	}
+	if clickErr == nil {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			ext.ownerMu.Lock()
+			denied := ext.current.denied != nil
+			ext.ownerMu.Unlock()
+			if denied {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("click navigation was not intercepted")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if clickErr == nil {
+		if _, err := invoke(map[string]any{"action": "snapshot"}); err == nil || !strings.Contains(err.Error(), "browser policy") {
+			t.Fatalf("operation continued after denied click navigation: %v", err)
+		}
+	}
+	if _, err := invoke(map[string]any{"action": "navigate", "url": allowed.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke(map[string]any{"action": "evaluate", "expression": fmt.Sprintf(`location.href=%q; new Promise(resolve=>setTimeout(resolve,1000))`, denied.URL)}); err == nil {
+		t.Fatal("evaluate navigation was not rejected")
+	}
+	if deniedRequests.Load() != 0 {
+		t.Fatal("navigation reached the denied destination")
+	}
+}
+
+func TestBrowserOperationsRejectExternalDeniedNavigation(t *testing.T) {
+	if _, err := builtin.FindChrome(); err != nil {
+		t.Skip("Chrome unavailable: ", err)
+	}
+	t.Setenv("AGENT_BROWSER_ENABLED", "false")
+	t.Setenv("AGENT_BROWSER_PATH", "")
+	allowed := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = writer.Write([]byte("allowed"))
+	}))
+	defer allowed.Close()
+	denied := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = writer.Write([]byte("denied"))
+	}))
+	defer denied.Close()
+	core := agentcore.New(agentcore.Config{})
+	defer core.Close()
+	ext := NewBrowserToolsExtension(builtin.ExtensionConfig{Browser: &builtin.BrowserToolConfig{Headless: true, AllowPrivate: true}}, nil)
+	defer ext.Dispose()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := ext.Init(ctx, core); err != nil {
+		t.Fatal(err)
+	}
+	invoke := func(input map[string]any) (any, error) {
+		raw, _ := json.Marshal(input)
+		return ext.run(ctx, raw)
+	}
+	if _, err := invoke(map[string]any{"action": "navigate", "url": allowed.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chromedp.Run(ext.page, chromedp.Navigate(denied.URL)); err != nil {
+		t.Fatal(err)
+	}
+	var currentURL string
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := chromedp.Run(ext.page, chromedp.Location(&currentURL))
+		if err == nil && strings.TrimRight(currentURL, "/") == strings.TrimRight(denied.URL, "/") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("test did not reach denied origin: %q err=%v", currentURL, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deniedStatus, err := invoke(map[string]any{"action": "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedTab := deniedStatus.(map[string]any)["tab_id"]
+	other, err := invoke(map[string]any{"action": "tab_new", "url": allowed.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke(map[string]any{"action": "tab_switch", "tab_id": deniedTab}); err != nil {
+		t.Fatal(err)
+	}
+	ext.policy = &BrowserPolicyConfig{
+		DefaultOriginPolicy: &BrowserOriginPolicy{Access: "deny"},
+		Origins:             map[string]BrowserOriginPolicy{allowed.URL: {Access: "allow"}},
+	}
+	for _, input := range []map[string]any{
+		{"action": "snapshot"},
+		{"action": "type", "ref": "@e1", "text": "secret"},
+		{"action": "click", "ref": "@e1"},
+		{"action": "evaluate", "expression": "document.body.textContent"},
+		{"action": "press", "key": "Enter"},
+		{"action": "back"},
+		{"action": "screenshot"},
+	} {
+		if _, err := invoke(input); err == nil || !strings.Contains(err.Error(), "browser policy") {
+			t.Fatalf("%v continued on denied origin: %v", input, err)
+		}
+	}
+	if _, err := invoke(map[string]any{"action": "tab_switch", "tab_id": other.(map[string]any)["tab_id"]}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invoke(map[string]any{"action": "tab_switch", "tab_id": deniedTab}); err == nil || !strings.Contains(err.Error(), "browser policy") {
+		t.Fatalf("tab_switch accepted denied origin: %v", err)
+	}
+	if err := chromedp.Run(ext.page, chromedp.Location(&currentURL)); err != nil || strings.TrimRight(currentURL, "/") != strings.TrimRight(allowed.URL, "/") {
+		t.Fatalf("denied tab became current: %q err=%v", currentURL, err)
+	}
 }
 
 func TestBrowserConsolePrivacyAndBounds(t *testing.T) {

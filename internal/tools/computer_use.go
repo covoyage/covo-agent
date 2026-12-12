@@ -38,6 +38,9 @@ func (p *ComputerUsePolicy) CheckApp(app string) error {
 	}
 	target := strings.ToLower(strings.TrimSpace(app))
 	if target == "" {
+		if p.restricted() {
+			return fmt.Errorf("computer_use: foreground app is required by policy")
+		}
 		return nil
 	}
 	for _, denied := range p.DeniedApps {
@@ -59,6 +62,10 @@ func (p *ComputerUsePolicy) CheckApp(app string) error {
 	return nil
 }
 
+func (p *ComputerUsePolicy) restricted() bool {
+	return p != nil && (len(p.AllowedApps) > 0 || len(p.DeniedApps) > 0 || strings.EqualFold(strings.TrimSpace(p.DefaultAppAccess), "deny"))
+}
+
 func appRuleMatches(target, rule string) bool {
 	r := strings.ToLower(strings.TrimSpace(rule))
 	if r == "" {
@@ -71,19 +78,19 @@ func appRuleMatches(target, rule string) bool {
 }
 
 var computerBlockedKeyCombos = map[string]string{
-	"cmd+shift+backspace":    "Empty Trash — blocked for safety",
-	"alt+cmd+backspace":      "Force Delete — blocked for safety",
-	"cmd+ctrl+q":             "Lock Screen — blocked for safety",
-	"cmd+shift+q":            "Log Out — blocked for safety",
-	"alt+cmd+shift+q":        "Force Log Out — blocked for safety",
-	"super+r":                "Run dialog — blocked for safety",
-	"ctrl+shift+escape":      "Task Manager — blocked for safety",
-	"alt+ctrl+delete":        "System security/reboot screen — blocked for safety",
-	"alt+f4":                 "Close window — blocked for safety",
-	"super+x":                "Power menu — blocked for safety",
-	"alt+ctrl+f2":            "TTY switch — blocked for safety",
-	"alt+f2":                 "Run dialog — blocked for safety",
-	"alt+ctrl+t":             "Terminal launch — blocked for safety",
+	"cmd+shift+backspace": "Empty Trash — blocked for safety",
+	"alt+cmd+backspace":   "Force Delete — blocked for safety",
+	"cmd+ctrl+q":          "Lock Screen — blocked for safety",
+	"cmd+shift+q":         "Log Out — blocked for safety",
+	"alt+cmd+shift+q":     "Force Log Out — blocked for safety",
+	"super+r":             "Run dialog — blocked for safety",
+	"ctrl+shift+escape":   "Task Manager — blocked for safety",
+	"alt+ctrl+delete":     "System security/reboot screen — blocked for safety",
+	"alt+f4":              "Close window — blocked for safety",
+	"super+x":             "Power menu — blocked for safety",
+	"alt+ctrl+f2":         "TTY switch — blocked for safety",
+	"alt+f2":              "Run dialog — blocked for safety",
+	"alt+ctrl+t":          "Terminal launch — blocked for safety",
 }
 
 var computerBlockedTextPatterns = []struct {
@@ -172,6 +179,7 @@ type computerFrame struct {
 	ScaleX        float64
 	ScaleY        float64
 	Captured      time.Time
+	App           string
 }
 
 func (f *computerFrame) toLogical(x, y int) (int, int) {
@@ -245,6 +253,7 @@ var computerFrameSeq atomic.Uint64
 // captureScreenshotFn and captureLogicalDisplaySizeFn are replaced in tests.
 var captureScreenshotFn = captureScreenshotDefault
 var captureLogicalDisplaySizeFn = captureLogicalDisplaySizeDefault
+var foregroundAppFn = foregroundAppDefault
 
 func buildComputerUseTool() *agentcore.Tool {
 	return buildComputerUseToolWithStore(nil, computerFrames)
@@ -271,6 +280,7 @@ func buildComputerUseToolWithStore(policy *ComputerUsePolicy, frames *computerFr
 			"",
 			"Call screenshot before click/drag/secondary_action. Coordinates are pixels",
 			"in that screenshot (top-left origin); HiDPI/Retina scaling is converted automatically.",
+			"Restrictive app policies also require a current screenshot frame for other input actions.",
 			"Frames expire after 30s. Use inspect_ui on macOS to query accessibility elements with coordinates.",
 			"",
 			"macOS: cliclick/Quartz CGEvent/osascript. Linux: xdotool/ydotool/wmctrl. Windows: PowerShell/user32.",
@@ -307,13 +317,47 @@ func buildComputerUseToolWithStore(policy *ComputerUsePolicy, frames *computerFr
 			if err != nil {
 				return nil, err
 			}
+			requireInputFrame := func() (*computerFrame, error) {
+				if !policy.restricted() {
+					switch p.Action {
+					case "click", "drag", "secondary_action":
+						return frames.require(p.FrameID)
+					default:
+						return nil, nil
+					}
+				}
+				frame, err := frames.require(p.FrameID)
+				if err != nil {
+					return nil, err
+				}
+				app, err := foregroundAppFn()
+				if err != nil {
+					return nil, fmt.Errorf("computer_use: cannot verify foreground app: %w", err)
+				}
+				if app == "" || !strings.EqualFold(strings.TrimSpace(app), strings.TrimSpace(frame.App)) {
+					return nil, fmt.Errorf("computer_use: foreground app changed since screenshot; screenshot again")
+				}
+				if err := policy.CheckApp(app); err != nil {
+					return nil, err
+				}
+				return frame, nil
+			}
 			switch p.Action {
 			case "screenshot":
-				return takeScreenshotWithStore(frames)
+				return takeScreenshotWithStore(frames, policy)
 			case "inspect_ui":
 				if p.App != "" {
 					if err := policy.CheckApp(p.App); err != nil {
 						return nil, err
+					}
+				}
+				if policy.restricted() {
+					frame, err := requireInputFrame()
+					if err != nil {
+						return nil, err
+					}
+					if p.App == "" {
+						p.App = frame.App
 					}
 				}
 				return inspectUI(p.App, p.MaxElements, frames.latest())
@@ -332,24 +376,34 @@ func buildComputerUseToolWithStore(policy *ComputerUsePolicy, frames *computerFr
 				}
 				return focusApp(p.App)
 			case "click":
-				frame, err := frames.require(p.FrameID)
+				frame, err := requireInputFrame()
 				if err != nil {
 					return nil, err
 				}
-				lx, ly := frame.toLogical(p.X, p.Y)
-				return click(lx, ly)
+				if frame != nil {
+					p.X, p.Y = frame.toLogical(p.X, p.Y)
+				}
+				return click(p.X, p.Y)
 			case "scroll":
+				if _, err := requireInputFrame(); err != nil {
+					return nil, err
+				}
 				return scroll(p.Amount)
 			case "drag":
-				frame, err := frames.require(p.FrameID)
+				frame, err := requireInputFrame()
 				if err != nil {
 					return nil, err
 				}
-				lx, ly := frame.toLogical(p.X, p.Y)
-				ldx, ldy := frame.toLogicalDelta(p.DX, p.DY)
-				return drag(lx, ly, ldx, ldy)
+				if frame != nil {
+					p.X, p.Y = frame.toLogical(p.X, p.Y)
+					p.DX, p.DY = frame.toLogicalDelta(p.DX, p.DY)
+				}
+				return drag(p.X, p.Y, p.DX, p.DY)
 			case "type_text":
 				if err := checkComputerBlockedText(p.Text); err != nil {
+					return nil, err
+				}
+				if _, err := requireInputFrame(); err != nil {
 					return nil, err
 				}
 				return typeTxt(p.Text)
@@ -357,19 +411,27 @@ func buildComputerUseToolWithStore(policy *ComputerUsePolicy, frames *computerFr
 				if err := checkComputerBlockedKeyCombo(p.Key); err != nil {
 					return nil, err
 				}
+				if _, err := requireInputFrame(); err != nil {
+					return nil, err
+				}
 				return pressK(p.Key)
 			case "set_value":
 				if err := checkComputerBlockedText(p.Value); err != nil {
 					return nil, err
 				}
+				if _, err := requireInputFrame(); err != nil {
+					return nil, err
+				}
 				return setVal(p.Value)
 			case "secondary_action":
-				frame, err := frames.require(p.FrameID)
+				frame, err := requireInputFrame()
 				if err != nil {
 					return nil, err
 				}
-				lx, ly := frame.toLogical(p.X, p.Y)
-				return rightClick(lx, ly)
+				if frame != nil {
+					p.X, p.Y = frame.toLogical(p.X, p.Y)
+				}
+				return rightClick(p.X, p.Y)
 			default:
 				return nil, fmt.Errorf("unknown action: %s", p.Action)
 			}
@@ -405,10 +467,21 @@ func parseComputerUseArgs(args json.RawMessage) (computerUseArgs, error) {
 }
 
 func takeScreenshot() (any, error) {
-	return takeScreenshotWithStore(computerFrames)
+	return takeScreenshotWithStore(computerFrames, nil)
 }
 
-func takeScreenshotWithStore(frames *computerFrameStore) (any, error) {
+func takeScreenshotWithStore(frames *computerFrameStore, policy *ComputerUsePolicy) (any, error) {
+	app := ""
+	if policy.restricted() {
+		var err error
+		app, err = foregroundAppFn()
+		if err != nil {
+			return nil, fmt.Errorf("computer_use: cannot verify foreground app: %w", err)
+		}
+		if err := policy.CheckApp(app); err != nil {
+			return nil, err
+		}
+	}
 	dir := filepath.Join(os.TempDir(), "covo-computer")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("screenshot dir: %w", err)
@@ -429,6 +502,15 @@ func takeScreenshotWithStore(frames *computerFrameStore) (any, error) {
 			scaleX, scaleY = sx, sy
 		}
 	}
+	if policy.restricted() {
+		current, err := foregroundAppFn()
+		if err != nil {
+			return nil, fmt.Errorf("computer_use: cannot verify foreground app after screenshot: %w", err)
+		}
+		if current == "" || !strings.EqualFold(strings.TrimSpace(current), strings.TrimSpace(app)) {
+			return nil, fmt.Errorf("computer_use: foreground app changed during screenshot")
+		}
+	}
 	frames.set(computerFrame{
 		ID:            id,
 		Path:          path,
@@ -439,6 +521,7 @@ func takeScreenshotWithStore(frames *computerFrameStore) (any, error) {
 		ScaleX:        scaleX,
 		ScaleY:        scaleY,
 		Captured:      time.Now(),
+		App:           app,
 	})
 	return map[string]any{
 		"action":         "screenshot",
@@ -452,6 +535,33 @@ func takeScreenshotWithStore(frames *computerFrameStore) (any, error) {
 		"frame_id":       id,
 		"note":           "click/drag coordinates are pixels in this image (top-left origin); HiDPI scaling is converted automatically. Inspect the PNG before clicking.",
 	}, nil
+}
+
+func foregroundAppDefault() (string, error) {
+	var out []byte
+	var err error
+	switch runtime.GOOS {
+	case "darwin":
+		out, err = exec.Command("osascript", "-e", `tell application "System Events" to get name of first application process whose frontmost is true`).Output()
+	case "linux":
+		var pid []byte
+		pid, err = exec.Command("xdotool", "getactivewindow", "getwindowpid").Output()
+		if err == nil {
+			out, err = exec.Command("ps", "-p", strings.TrimSpace(string(pid)), "-o", "comm=").Output()
+		}
+	case "windows":
+		out, err = exec.Command("powershell", "-NoProfile", "-Command", `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); }'; $h=[W]::GetForegroundWindow(); $p=0; [void][W]::GetWindowThreadProcessId($h,[ref]$p); (Get-Process -Id $p).ProcessName`).Output()
+	default:
+		return "", fmt.Errorf("unsupported OS: %s", runtime.GOOS)
+	}
+	if err != nil {
+		return "", err
+	}
+	app := strings.TrimSpace(string(out))
+	if app == "" {
+		return "", fmt.Errorf("no foreground application")
+	}
+	return app, nil
 }
 
 func captureLogicalDisplaySizeDefault() (int, int, bool) {

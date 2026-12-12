@@ -449,7 +449,7 @@ func TestToolCatalogCoversConditionalTools(t *testing.T) {
 	for _, match := range catalogNameRe.FindAllStringSubmatch(string(data), -1) {
 		documented[match[1]] = true
 	}
-	for _, name := range []string{"i2c", "spi", "tmux"} {
+	for _, name := range []string{"i2c", "spi", "tmux", "tts"} {
 		if !documented[name] {
 			t.Errorf("conditionally registered tool %q missing from catalog", name)
 		}

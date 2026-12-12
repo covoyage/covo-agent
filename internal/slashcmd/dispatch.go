@@ -316,7 +316,10 @@ func handleClear(sctx *SlashContext, parts []string) bool {
 	}
 	if sctx.Runtime.State != nil {
 		sm := newCA.SessionManager()
-		sm.EnsureCurrentSession(sctx.Runtime.Context, sctx.Runtime.WorkingDir)
+		if err := sm.EnsureCurrentSession(sctx.Runtime.Context, sctx.Runtime.WorkingDir); err != nil {
+			sctx.UI.App.PrintError(err)
+			return true
+		}
 		sctx.Runtime.State.BindPromptQueueSession(sctx.Runtime.Context, sm, sm.CurrentID())
 		sctx.Runtime.State.ResetPromptQueue()
 	}

@@ -100,6 +100,7 @@ type CovoAgent struct {
 	workshopStore            *evolution.WorkshopStore
 	curator                  *evolution.Curator
 	curatorCancel            context.CancelFunc
+	curatorDone              chan struct{}
 	personaMgr               *evolution.PersonaManager
 	backgroundReviewer       *BackgroundReviewer
 	promptBuilder            *PromptBuilder
@@ -147,6 +148,7 @@ type CovoAgent struct {
 	standingOrders           *toolsstandingorders.StandingOrdersStore
 	dreamingEngine           *evolution.DreamingEngine
 	dreamingCancel           context.CancelFunc
+	dreamingDone             chan struct{}
 	workspaceOnly            bool // when true, file tools restricted to workspace directory
 	extraWorkspaceRoots      []string
 	trustedSkillRoots        []string
@@ -168,6 +170,7 @@ type CovoAgent struct {
 	surface                  PresentationSurface
 	lease                    SessionLease
 	commands                 *CommandQueue
+	closeOnce                sync.Once
 
 	// ExecutionPhase (Plan/Act) — orthogonal to AgentMode. In Plan mode,
 	// mutating tools are blocked by planModeGateBeforeHook and filtered
@@ -1100,7 +1103,11 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		ca.curatorCancel = cancel
-		go ca.curator.Start(ctx)
+		ca.curatorDone = make(chan struct{})
+		safego.SafeGo(func() {
+			defer close(ca.curatorDone)
+			ca.curator.Start(ctx)
+		}, curatorLogger)
 	}
 
 	// Initialize dreaming engine for timed memory consolidation
@@ -1122,7 +1129,11 @@ func NewCovoAgent(cfg CovoAgentConfig) (*CovoAgent, error) {
 		if dreamCfg.Enabled {
 			dreamCtx, dreamCancel := context.WithCancel(context.Background())
 			ca.dreamingCancel = dreamCancel
-			go ca.startDreamingLoop(dreamCtx)
+			ca.dreamingDone = make(chan struct{})
+			safego.SafeGo(func() {
+				defer close(ca.dreamingDone)
+				ca.startDreamingLoop(dreamCtx)
+			}, dreamLogger)
 		}
 	}
 
@@ -1842,87 +1853,6 @@ func splitAndTrim(s string) []string {
 	return result
 }
 
-func (ca *CovoAgent) isSubagent() bool {
-	return ca.baseCfg.IsSubagent || ca.baseCfg.ParentRolloutID != "" || strings.TrimSpace(ca.baseCfg.SubagentRole) != ""
-}
-
-func (ca *CovoAgent) Close() {
-	if ca.afterWriteUnsubscribe != nil {
-		ca.afterWriteUnsubscribe()
-		ca.afterWriteUnsubscribe = nil
-	}
-	// Wait out the async baseline snapshot: after Close no new work arrives,
-	// and the background goroutine must not outlive the store it writes to
-	// (its data dir may be torn down right after this, e.g. in tests).
-	if ca.snapshotMgr != nil {
-		ca.snapshotMgr.Shutdown()
-	}
-
-	if ca.trajectory != nil {
-		ca.trajectory.Save(false)
-	}
-
-	// Fire root-session-only SessionEnd shell hooks and curator pipeline.
-	// Child subagent shutdowns must not emit SessionEnd while the parent is active.
-	if !ca.isSubagent() {
-		if ca.shellHooks != nil && ca.shellHooks.HasEvent("SessionEnd") {
-			ca.shellHooks.Invoke("SessionEnd", ca.hookEventBase("SessionEnd"))
-		}
-		if ca.curator != nil {
-			ca.curator.OnSessionEnd(trajectoryToMaps(ca.Trajectory().Snapshot()), ca.auxLLMCall())
-		}
-	}
-
-	if ca.curatorCancel != nil {
-		ca.curatorCancel()
-	}
-	if ca.dreamingCancel != nil {
-		ca.dreamingCancel()
-	}
-	if ca.shellHooks != nil {
-		ca.shellHooks.Stop()
-	}
-	if ca.commands != nil {
-		ca.commands.Close()
-	}
-	if ca.core != nil {
-		ca.core.Close()
-	}
-	if ca.agentTools != nil {
-		ca.agentTools.CloseMCPConnections()
-	}
-	if ca.lspManager != nil {
-		ca.lspManager.Shutdown()
-	}
-	if ca.sandbox != nil {
-		if err := ca.sandbox.Close(); err != nil {
-			slog.Warn("close sandbox", "error", err)
-		}
-	}
-	if ca.rolloutRecorder != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := ca.rolloutRecorder.Flush(ctx); err != nil {
-			slog.Error("rollout remains unpersisted at agent close", "error", err)
-		}
-		cancel()
-	}
-	if ca.rolloutStore != nil {
-		if err := ca.rolloutStore.Close(); err != nil {
-			slog.Error("close rollout store", "error", err)
-		}
-	}
-	if ca.sessionMgr != nil {
-		ca.sessionMgr.Close()
-	}
-	if ca.gitWorktree != nil {
-		if preserved, err := ca.gitWorktree.Cleanup(); preserved != "" {
-			fmt.Fprintf(os.Stderr, "\n  Worktree preserved at: %s (has unpushed commits)\n", preserved)
-		} else if err != nil {
-			fmt.Fprintf(os.Stderr, "\n  Worktree cleanup: %v\n", err)
-		}
-	}
-}
-
 func (ca *CovoAgent) Run(ctx context.Context, input string) (result string, err error) {
 	if ca.rolloutRecorder != nil {
 		if err := ca.rolloutRecorder.Err(); err != nil {
@@ -2244,42 +2174,6 @@ func (ca *CovoAgent) Rebuild(mode AgentMode, provider agentcore.Provider, provid
 		}
 	}
 	return nil
-}
-
-func (ca *CovoAgent) startDreamingLoop(ctx context.Context) {
-	ca.baseCfg.Logger.Info("dreaming engine started",
-		"interval", ca.dreamingEngine.Config().Interval)
-	ticker := time.NewTicker(ca.dreamingEngine.Config().Interval)
-	defer ticker.Stop()
-
-	ca.runDreamingSweep()
-
-	for {
-		select {
-		case <-ctx.Done():
-			ca.baseCfg.Logger.Info("dreaming engine stopped")
-			return
-		case <-ticker.C:
-			ca.runDreamingSweep()
-		}
-	}
-}
-
-func (ca *CovoAgent) runDreamingSweep() {
-	if ca.dreamingEngine == nil || ca.baseCfg.Logger == nil {
-		return
-	}
-	entry, err := ca.dreamingEngine.Run(context.Background())
-	if err != nil {
-		ca.baseCfg.Logger.Warn("dreaming sweep failed", "error", err)
-		return
-	}
-	ca.baseCfg.Logger.Info("dreaming sweep complete",
-		"entries_in", entry.EntriesIn,
-		"entries_out", entry.EntriesOut,
-		"stale", entry.StaleFound,
-		"conflicts", entry.Conflicts,
-		"summary", entry.Summary)
 }
 
 func (ca *CovoAgent) DreamingEngine() *evolution.DreamingEngine {

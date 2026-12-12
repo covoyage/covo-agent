@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,6 +197,71 @@ func TestComputerUseSafetyBlocksDangerousKeysTextAndApps(t *testing.T) {
 	}
 }
 
+func TestComputerUseScreenshotForegroundPolicy(t *testing.T) {
+	previousCapture, previousForeground := captureScreenshotFn, foregroundAppFn
+	t.Cleanup(func() { captureScreenshotFn, foregroundAppFn = previousCapture, previousForeground })
+	captureCalled := false
+	captureScreenshotFn = func(path string) (int, int, error) {
+		captureCalled = true
+		return 100, 100, nil
+	}
+	foregroundAppFn = func() (string, error) { return "Terminal", nil }
+	policy := &ComputerUsePolicy{AllowedApps: []string{"Safari"}}
+	tool := buildComputerUseToolWithStore(policy, &computerFrameStore{})
+	if _, err := tool.Func(context.Background(), json.RawMessage(`{"action":"screenshot"}`)); err == nil || !strings.Contains(err.Error(), "not in allowed_apps") {
+		t.Fatalf("denied foreground app captured: %v", err)
+	}
+	if captureCalled {
+		t.Fatal("screenshot captured a denied app")
+	}
+	foregroundAppFn = func() (string, error) { return "", errors.New("accessibility unavailable") }
+	if _, err := tool.Func(context.Background(), json.RawMessage(`{"action":"screenshot"}`)); err == nil || !strings.Contains(err.Error(), "cannot verify foreground app") {
+		t.Fatalf("unknown foreground app did not fail closed: %v", err)
+	}
+}
+
+func TestComputerUseInputsCannotBypassForegroundPolicy(t *testing.T) {
+	previousForeground := foregroundAppFn
+	t.Cleanup(func() { foregroundAppFn = previousForeground })
+	frames := &computerFrameStore{}
+	frames.set(computerFrame{ID: "allowed-frame", App: "Safari", Captured: time.Now()})
+	tool := buildComputerUseToolWithStore(&ComputerUsePolicy{AllowedApps: []string{"Safari"}}, frames)
+	for _, app := range []string{"", "Terminal"} {
+		foregroundAppFn = func() (string, error) { return "Terminal", nil }
+		raw, _ := json.Marshal(map[string]any{"action": "click", "app": app, "x": 1, "y": 2, "frame_id": "allowed-frame"})
+		if _, err := tool.Func(context.Background(), raw); err == nil || !strings.Contains(err.Error(), "foreground app changed") {
+			t.Fatalf("app %q bypassed foreground policy: %v", app, err)
+		}
+	}
+	if err := (&ComputerUsePolicy{AllowedApps: []string{"Safari"}}).CheckApp(""); err == nil {
+		t.Fatal("empty app passed restrictive policy")
+	}
+}
+
+func TestComputerUseRejectsForegroundSwitchForAllGlobalInputs(t *testing.T) {
+	previousForeground := foregroundAppFn
+	t.Cleanup(func() { foregroundAppFn = previousForeground })
+	frames := &computerFrameStore{}
+	frames.set(computerFrame{ID: "allowed-frame", App: "Safari", Captured: time.Now()})
+	tool := buildComputerUseToolWithStore(&ComputerUsePolicy{AllowedApps: []string{"Safari"}}, frames)
+	foregroundAppFn = func() (string, error) { return "Notes", nil }
+	for _, action := range []map[string]any{
+		{"action": "click", "x": 1, "y": 2},
+		{"action": "drag", "x": 1, "y": 2},
+		{"action": "secondary_action", "x": 1, "y": 2},
+		{"action": "scroll"},
+		{"action": "type_text", "text": "hello"},
+		{"action": "press_key", "key": "return"},
+		{"action": "set_value", "value": "hello"},
+	} {
+		action["frame_id"] = "allowed-frame"
+		raw, _ := json.Marshal(action)
+		if _, err := tool.Func(context.Background(), raw); err == nil || !strings.Contains(err.Error(), "foreground app changed") {
+			t.Fatalf("%v did not reject foreground switch: %v", action, err)
+		}
+	}
+}
+
 func TestComputerUseFrameStoreIsolatedPerToolInstance(t *testing.T) {
 	prevCap := captureScreenshotFn
 	prevDisp := captureLogicalDisplaySizeFn
@@ -227,5 +293,3 @@ func TestComputerUseFrameStoreIsolatedPerToolInstance(t *testing.T) {
 		t.Fatalf("toolB saw toolA's frame: %v", err)
 	}
 }
-
-

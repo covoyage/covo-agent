@@ -95,6 +95,7 @@ func NewBackgroundReviewerFromFunc(fn func(ctx context.Context, systemPrompt, us
 
 type BackgroundReviewer struct {
 	mu          sync.Mutex
+	wg          sync.WaitGroup
 	reviewer    LLMReviewer
 	reviewType  ReviewType
 	lastReview  time.Time
@@ -123,7 +124,7 @@ func (r *BackgroundReviewer) reviewPrompt() string {
 	}
 }
 
-func (r *BackgroundReviewer) SpawnReview(conversation []map[string]any) {
+func (r *BackgroundReviewer) SpawnReview(ctx context.Context, conversation []map[string]any) {
 	r.mu.Lock()
 	elapsed := time.Since(r.lastReview)
 	if elapsed < r.minInterval {
@@ -131,13 +132,15 @@ func (r *BackgroundReviewer) SpawnReview(conversation []map[string]any) {
 		return
 	}
 	r.lastReview = time.Now()
+	r.wg.Add(1)
 	r.mu.Unlock()
 
 	safego.SafeGo(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer r.wg.Done()
+		reviewCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 
-		response, err := r.reviewer.Review(ctx, r.reviewPrompt(), "", conversation)
+		response, err := r.reviewer.Review(reviewCtx, r.reviewPrompt(), "", conversation)
 
 		result := ReviewResult{
 			Summary: response,
@@ -152,6 +155,10 @@ func (r *BackgroundReviewer) SpawnReview(conversation []map[string]any) {
 		r.results = append(r.results, result)
 		r.mu.Unlock()
 	}, nil)
+}
+
+func (r *BackgroundReviewer) Wait() {
+	r.wg.Wait()
 }
 
 func (r *BackgroundReviewer) parseActions(response string) []ReviewAction {

@@ -312,6 +312,7 @@ The native `scan` recipe `ai-infra-guard` expects an independently installed Cob
 | `tool_describe` | Refresh the full JSON schema for a tool when its search result is missing or stale. | safe |
 | `tool_search` | Discover tools with BM25 capability search or exact-name selection. | safe |
 | `threat_model` | Read, save, amend, or list the engagement's shared threat model. Incomplete saves return `validation_required`, `saved=false`, and `missing_fields`; supply observed context explicitly rather than inventing values or repeating unchanged requests. | undeclared |
+| `tts` | Convert text to speech and save as an audio file. | undeclared |
 | `transcribe` | Transcribe speech from audio or video files to text. | undeclared |
 | `update_goal` | Update the status of the current session goal. | undeclared |
 | `update_plan` | Ordered plan for the current task (not a durable tracker; use todo for this turn, kanban/goal to persist). | undeclared |

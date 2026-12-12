@@ -20,6 +20,8 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
@@ -69,6 +71,7 @@ type browserTab struct {
 	refs    *builtin.RefMapper
 	console []map[string]string
 	dialog  *page.EventJavascriptDialogOpening
+	denied  error
 }
 
 func NewBrowserToolsExtension(cfg builtin.ExtensionConfig, analyze toolsmedia.ImageAnalyzer, options ...BrowserOptions) *BrowserToolsExtension {
@@ -343,6 +346,37 @@ func (e *BrowserToolsExtension) attachTab(ctx, pageCtx context.Context, cancel c
 	if err := e.withPage(ctx, pageCtx, func(runCtx context.Context) error { return chromedp.Run(runCtx, runtime.Enable()) }); err != nil {
 		return err
 	}
+	if e.policy != nil {
+		chromedp.ListenTarget(pageCtx, func(event any) {
+			paused, ok := event.(*fetch.EventRequestPaused)
+			if !ok || paused.ResourceType != network.ResourceTypeDocument {
+				return
+			}
+			safego.SafeGo(func() {
+				runCtx, cancel := context.WithTimeout(pageCtx, 5*time.Second)
+				defer cancel()
+				var err error
+				requestURL := ""
+				if paused.Request != nil {
+					requestURL = paused.Request.URL
+				}
+				if e.checkBrowserOriginURL(requestURL) != nil {
+					e.ownerMu.Lock()
+					tab.denied = fmt.Errorf("browser policy: navigation to %s is denied", originSummary(requestURL))
+					e.ownerMu.Unlock()
+					err = chromedp.Run(runCtx, fetch.FailRequest(paused.RequestID, network.ErrorReasonAccessDenied))
+				} else {
+					err = chromedp.Run(runCtx, fetch.ContinueRequest(paused.RequestID))
+				}
+				_ = err
+			}, nil)
+		})
+		if err := e.withPage(ctx, pageCtx, func(runCtx context.Context) error {
+			return chromedp.Run(runCtx, fetch.Enable().WithPatterns([]*fetch.RequestPattern{{ResourceType: network.ResourceTypeDocument, RequestStage: fetch.RequestStageRequest}}))
+		}); err != nil {
+			return err
+		}
+	}
 	if err := startBrowserNetworkCapture(pageCtx, e.cfg.Browser.NetworkObservation); err != nil {
 		return err
 	}
@@ -593,10 +627,17 @@ func (e *BrowserToolsExtension) run(ctx context.Context, args json.RawMessage) (
 			}
 			var data []byte
 			err := e.withPage(ctx, e.page, func(runCtx context.Context) error {
-				if input.FullPage {
-					return chromedp.Run(runCtx, chromedp.FullScreenshot(&data, 100))
+				if err := e.checkCurrentOrigin(runCtx); err != nil {
+					return err
 				}
-				return chromedp.Run(runCtx, chromedp.CaptureScreenshot(&data))
+				if input.FullPage {
+					if err := chromedp.Run(runCtx, chromedp.FullScreenshot(&data, 100)); err != nil {
+						return err
+					}
+				} else if err := chromedp.Run(runCtx, chromedp.CaptureScreenshot(&data)); err != nil {
+					return err
+				}
+				return e.checkCurrentOrigin(runCtx)
 			})
 			if err != nil {
 				return nil, err
@@ -607,6 +648,11 @@ func (e *BrowserToolsExtension) run(ctx context.Context, args json.RawMessage) (
 			}
 			return browserScreenshotResult(ctx, e.dir, data, question, e.analyze)
 		case "console":
+			if e.page != nil {
+				if err := e.withPage(ctx, e.page, e.checkCurrentOrigin); err != nil {
+					return nil, err
+				}
+			}
 			e.consoleMu.Lock()
 			messages := append([]map[string]string{}, e.console...)
 			e.consoleMu.Unlock()
@@ -617,9 +663,15 @@ func (e *BrowserToolsExtension) run(ctx context.Context, args json.RawMessage) (
 			}
 			var response json.RawMessage
 			err := e.withPage(ctx, e.page, func(runCtx context.Context) error {
-				return chromedp.Run(runCtx, chromedp.ActionFunc(func(actionCtx context.Context) error {
+				if err := e.checkCurrentOrigin(runCtx); err != nil {
+					return err
+				}
+				if err := chromedp.Run(runCtx, chromedp.ActionFunc(func(actionCtx context.Context) error {
 					return cdp.Execute(actionCtx, input.CDPMethod, input.CDPParams, &response)
-				}))
+				})); err != nil {
+					return err
+				}
+				return e.checkCurrentOrigin(runCtx)
 			})
 			if err != nil {
 				return nil, err
@@ -629,6 +681,42 @@ func (e *BrowserToolsExtension) run(ctx context.Context, args json.RawMessage) (
 	}
 	result, err := e.delegate(ctx, args)
 	return result, err
+}
+
+func (e *BrowserToolsExtension) checkBrowserOriginURL(rawURL string) error {
+	if e.policy == nil || rawURL == "about:blank" {
+		return nil
+	}
+	parsed, err := normalizeBrowserURL(rawURL, e.cfg.Browser.AllowPrivate)
+	if err != nil {
+		return err
+	}
+	return e.policy.CheckAccess(parsed)
+}
+
+func (e *BrowserToolsExtension) checkCurrentOrigin(ctx context.Context) error {
+	if e.policy == nil {
+		return nil
+	}
+	contextTarget := chromedp.FromContext(ctx)
+	if contextTarget == nil || contextTarget.Target == nil {
+		return fmt.Errorf("browser policy: cannot determine current origin: no controlled target")
+	}
+	targetInfo := contextTarget.Target
+	if tab := e.tabs[targetInfo.TargetID]; tab != nil {
+		e.ownerMu.Lock()
+		denied := tab.denied
+		tab.denied = nil
+		e.ownerMu.Unlock()
+		if denied != nil {
+			return denied
+		}
+	}
+	var current string
+	if err := chromedp.Run(ctx, chromedp.Location(&current)); err != nil {
+		return fmt.Errorf("browser policy: cannot determine current origin: %w", err)
+	}
+	return e.checkBrowserOriginURL(current)
 }
 
 func (e *BrowserToolsExtension) setHumanPaused(paused bool) {
@@ -664,6 +752,18 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 	var snapshot string
 	var value any
 	err := e.withPage(ctx, e.page, func(runCtx context.Context) error {
+		if input.Action == "navigate" {
+			if tab := e.tabs[chromedp.FromContext(runCtx).Target.TargetID]; tab != nil {
+				e.ownerMu.Lock()
+				tab.denied = nil
+				e.ownerMu.Unlock()
+			}
+		}
+		if input.Action != "navigate" {
+			if err := e.checkCurrentOrigin(runCtx); err != nil {
+				return err
+			}
+		}
 		var action chromedp.Action
 		switch input.Action {
 		case "navigate":
@@ -694,6 +794,8 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 						if err := e.policy.CheckUploads(pageURL); err != nil {
 							return err
 						}
+					} else {
+						return fmt.Errorf("browser policy: cannot determine current origin for upload")
 					}
 				}
 				if e.uploadBytes >= 128<<20 {
@@ -748,6 +850,17 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 			return chromedp.Run(runCtx, chromedp.ActionFunc(func(actionCtx context.Context) error {
 				params := runtime.Evaluate(input.Expression).WithReturnByValue(true).WithAwaitPromise(true)
 				if input.FrameID != "" {
+					if e.policy != nil {
+						e.ownerMu.Lock()
+						frameURL, ok := e.frameOrigins[cdp.FrameID(input.FrameID)]
+						e.ownerMu.Unlock()
+						if !ok || frameURL == "" {
+							return fmt.Errorf("browser policy: cannot determine frame origin")
+						}
+						if err := e.checkBrowserOriginURL(frameURL); err != nil {
+							return err
+						}
+					}
 					contextID, err := page.CreateIsolatedWorld(cdp.FrameID(input.FrameID)).WithWorldName("covo-agent").Do(actionCtx)
 					if err != nil {
 						return err
@@ -762,9 +875,11 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 					return fmt.Errorf("JavaScript evaluation failed: %s", security.RedactDiagnostic(exception.Text))
 				}
 				if object != nil && len(object.Value) != 0 {
-					return json.Unmarshal(object.Value, &value)
+					if err := json.Unmarshal(object.Value, &value); err != nil {
+						return err
+					}
 				}
-				return nil
+				return e.checkCurrentOrigin(actionCtx)
 			}))
 		case "dialog":
 			e.dialogMu.Lock()
@@ -773,14 +888,23 @@ func (e *BrowserToolsExtension) interact(ctx context.Context, args json.RawMessa
 			if !pending || input.DialogID != "current" {
 				return fmt.Errorf("no matching dialog; use dialog_id=current from a snapshot")
 			}
-			return chromedp.Run(runCtx, page.HandleJavaScriptDialog(input.Accept).WithPromptText(input.PromptText))
+			if err := chromedp.Run(runCtx, page.HandleJavaScriptDialog(input.Accept).WithPromptText(input.PromptText)); err != nil {
+				return err
+			}
+			return e.checkCurrentOrigin(runCtx)
 		case "get_images":
-			return chromedp.Run(runCtx, chromedp.Evaluate(`Array.from(document.images).slice(0,100).map(img => ({src:img.currentSrc||img.src,alt:img.alt,width:img.naturalWidth,height:img.naturalHeight}))`, &value))
+			if err := chromedp.Run(runCtx, chromedp.Evaluate(`Array.from(document.images).slice(0,100).map(img => ({src:img.currentSrc||img.src,alt:img.alt,width:img.naturalWidth,height:img.naturalHeight}))`, &value)); err != nil {
+				return err
+			}
+			return e.checkCurrentOrigin(runCtx)
 		default:
 			return fmt.Errorf("unsupported browser action %q", input.Action)
 		}
 		if action != nil {
 			if err := chromedp.Run(runCtx, action); err != nil {
+				return err
+			}
+			if err := e.checkCurrentOrigin(runCtx); err != nil {
 				return err
 			}
 		}
@@ -957,6 +1081,9 @@ func (e *BrowserToolsExtension) manageTabs(ctx context.Context, action string, i
 			return nil, err
 		}
 		tab = e.tabs[id]
+	}
+	if err := e.withPage(ctx, tab.ctx, e.checkCurrentOrigin); err != nil {
+		return nil, err
 	}
 	e.selectTab(tab)
 	tab.refs.Clear()

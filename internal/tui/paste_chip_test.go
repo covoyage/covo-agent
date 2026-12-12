@@ -166,10 +166,8 @@ func TestPasteChipStyleAlwaysCarriesForegroundAndBackground(t *testing.T) {
 
 		// A bare "0" parameter resets every attribute, including the
 		// background that was just set.
-		for _, p := range strings.Split(params, ";") {
-			if p == "0" {
-				t.Fatalf("chip emits a bare SGR reset: %q", got)
-			}
+		if hasBareSGRReset(params) {
+			t.Fatalf("chip emits a bare SGR reset: %q", got)
 		}
 		if !hasColorSpec(params, "38", 30, 37, 90, 97) {
 			t.Fatalf("chip has no foreground: %q", got)
@@ -199,6 +197,45 @@ func hasColorSpec(params, extPrefix string, ranges ...int) bool {
 		}
 	}
 	return false
+}
+
+func hasBareSGRReset(params string) bool {
+	parts := strings.Split(params, ";")
+	for i := 0; i < len(parts); i++ {
+		switch parts[i] {
+		case "38", "48":
+			if i+1 < len(parts) {
+				switch parts[i+1] {
+				case "2":
+					i += 4
+				case "5":
+					i += 2
+				}
+			}
+		case "0":
+			return true
+		}
+	}
+	return false
+}
+
+func TestHasBareSGRReset(t *testing.T) {
+	for _, test := range []struct {
+		params string
+		want   bool
+	}{
+		{params: "0", want: true},
+		{params: "1;0;31", want: true},
+		{params: "38;2;0;0;0", want: false},
+		{params: "48;5;0", want: false},
+		{params: "38;2;0;0;0;0", want: true},
+		{params: "48;5;0;0", want: true},
+		{params: "1;31", want: false},
+	} {
+		if got := hasBareSGRReset(test.params); got != test.want {
+			t.Errorf("hasBareSGRReset(%q) = %v, want %v", test.params, got, test.want)
+		}
+	}
 }
 
 func TestPasteStoreNil(t *testing.T) {
